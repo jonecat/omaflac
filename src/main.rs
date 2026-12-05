@@ -1,45 +1,33 @@
-use omaflac::app::App;
-use omaflac::ui;
+use gtk::prelude::*;
+use gtk::Application;
+use omaflac::ui::theme::ThemeManager;
+use omaflac::ui::MainWindow;
 use omaflac::updater::Updater;
-use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use std::io::{self, stdout};
-use std::panic;
-use std::time::{Duration, Instant};
 
-fn setup_panic_hook() {
-    let original_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |panic_info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
-        original_hook(panic_info);
-    }));
-}
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn print_help() {
-    println!("OmaFLAC {} — Audiophile Terminal FLAC & Music Player", Updater::display_version());
+    println!(
+        "OmaFLAC {} — Audiophile Desktop Music Player for Omarchy Linux",
+        Updater::display_version()
+    );
     println!();
     println!("USAGE:");
-    println!("  omaflac                  Launch the interactive TUI player");
+    println!("  omaflac                  Launch the GTK4 desktop application");
     println!("  omaflac --version, -v    Print version and Git build revision");
     println!("  omaflac check-update     Check GitHub for available updates");
     println!("  omaflac update [--force] Download, compile, and install the latest version");
     println!("  omaflac --help, -h       Print this help message");
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "--version" | "-v" | "-V" | "version" => {
                 println!("OmaFLAC {}", Updater::display_version());
-                return Ok(());
+                return;
             }
             "check-update" | "--check-update" => {
                 std::process::exit(Updater::run_cli_check());
@@ -50,7 +38,7 @@ fn main() -> anyhow::Result<()> {
             }
             "--help" | "-h" | "help" => {
                 print_help();
-                return Ok(());
+                return;
             }
             other => {
                 eprintln!("Unknown option or command: {}", other);
@@ -61,93 +49,30 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    setup_panic_hook();
-
-    // Initialize terminal with alternate screen and mouse capture
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)?;
-
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    // Initialize application state
-    let mut app = match App::new() {
-        Ok(app) => app,
-        Err(e) => {
-            let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
-            eprintln!("Failed to initialize OmaFLAC: {}", e);
-            return Err(e);
-        }
-    };
-
-    let mut last_tick = Instant::now();
-
-    while !app.should_quit {
-        let fps = app.target_fps();
-        let tick_rate = Duration::from_nanos(1_000_000_000 / fps);
-
-        terminal.draw(|f| {
-            ui::render_app(f, &mut app);
-        })?;
-
-        let timeout = tick_rate
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or_else(|| Duration::from_millis(0));
-
-        if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    // Only process Press events (ignore Release on platforms that send them)
-                    if key.kind == crossterm::event::KeyEventKind::Press {
-                        app.handle_key(key);
-                    }
-                }
-                Event::Mouse(mouse) => {
-                    app.handle_mouse(mouse);
-                }
-                Event::Resize(_, _) => {
-                    // Redraw on next iteration
-                }
-                _ => {}
-            }
-        }
-
-        if last_tick.elapsed() >= tick_rate {
-            app.on_tick();
-            last_tick = Instant::now();
-        }
+    // Default to GTK4's hardware-accelerated OpenGL renderer unless explicitly overridden,
+    // avoiding GskVulkanRenderer swapchain/staging hangs during 60 FPS visualizer playback on Wayland/Hyprland.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "gl");
     }
 
-    let should_restart = app.should_restart;
-    drop(app);
+    // Initialize and run the GTK4 application
+    let app = Application::builder()
+        .application_id("io.github.jonecat.omaflac")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
 
-    // Cleanup terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        Show
-    )?;
-    terminal.show_cursor()?;
-
-    if should_restart {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let bin_path = Updater::install_binary_path();
-            let target = if bin_path.exists() {
-                bin_path
-            } else {
-                std::env::current_exe().unwrap_or(bin_path)
-            };
-            let _ = std::process::Command::new(target).exec();
+    let window_holder: Rc<RefCell<Option<Rc<MainWindow>>>> = Rc::new(RefCell::new(None));
+    let holder = Rc::clone(&window_holder);
+    app.connect_activate(move |app| {
+        if let Some(ref existing) = *holder.borrow() {
+            existing.present();
+            return;
         }
-    }
+        ThemeManager::init();
+        let main_window = MainWindow::new(app);
+        main_window.present();
+        *holder.borrow_mut() = Some(main_window);
+    });
 
-    println!("OmaFLAC terminated cleanly. Goodbye!");
-    Ok(())
+    app.run_with_args(&Vec::<String>::new());
 }

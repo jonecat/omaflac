@@ -20,6 +20,8 @@ struct VisualizerState {
     peak_values: Vec<f32>,
     fft: Arc<dyn rustfft::Fft<f32>>,
     complex_buffer: Vec<Complex<f32>>,
+    scratch_buffer: Vec<Complex<f32>>,
+    hann_window: Vec<f32>,
 }
 
 impl Default for VisualizerBridge {
@@ -32,6 +34,11 @@ impl VisualizerBridge {
     pub fn new(sample_rate: u32) -> Self {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len();
+        let mut hann_window = Vec::with_capacity(FFT_SIZE);
+        for i in 0..FFT_SIZE {
+            hann_window.push(0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()));
+        }
         Self {
             state: Arc::new(Mutex::new(VisualizerState {
                 sample_buffer: vec![0.0; FFT_SIZE],
@@ -42,6 +49,8 @@ impl VisualizerBridge {
                 peak_values: vec![0.0; NUM_BANDS],
                 fft,
                 complex_buffer: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+                scratch_buffer: vec![Complex::new(0.0, 0.0); scratch_len],
+                hann_window,
             })),
         }
     }
@@ -49,6 +58,20 @@ impl VisualizerBridge {
     pub fn set_fps(&self, fps: u64) {
         if let Ok(mut state) = self.state.lock() {
             state.fps = (fps as u32).clamp(10, 240);
+        }
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.state.lock().map(|s| s.fps).unwrap_or(60)
+    }
+
+    pub fn is_silent(&self) -> bool {
+        if let Ok(state) = self.state.lock() {
+            state.band_values.iter().all(|&v| v <= 1e-4)
+                && state.peak_values.iter().all(|&v| v <= 1e-4)
+                && state.sample_buffer.iter().all(|&v| v.abs() <= 1e-5)
+        } else {
+            true
         }
     }
 
@@ -79,9 +102,20 @@ impl VisualizerBridge {
     }
 
     pub fn get_bands(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut bands = [0.0f32; NUM_BANDS];
+        let mut peaks = [0.0f32; NUM_BANDS];
+        self.read_bands(&mut bands, &mut peaks);
+        (bands.to_vec(), peaks.to_vec())
+    }
+
+    pub fn read_bands(&self, out_bands: &mut [f32; NUM_BANDS], out_peaks: &mut [f32; NUM_BANDS]) {
         let mut state = match self.state.lock() {
             Ok(s) => s,
-            Err(_) => return (vec![0.0; NUM_BANDS], vec![0.0; NUM_BANDS]),
+            Err(_) => {
+                out_bands.fill(0.0);
+                out_peaks.fill(0.0);
+                return;
+            }
         };
 
         // Extract ordered sample window with Hann windowing into preallocated complex buffer
@@ -89,13 +123,18 @@ impl VisualizerBridge {
         for i in 0..FFT_SIZE {
             let idx = (write_pos + i) % FFT_SIZE;
             let sample = state.sample_buffer[idx];
-            let hann = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
+            let hann = state.hann_window[i];
             state.complex_buffer[i] = Complex::new(sample * hann, 0.0);
         }
 
-        // Perform in-place FFT using pre-planned transform
+        // Perform in-place FFT using pre-planned transform and zero-alloc scratch buffer
         let fft = Arc::clone(&state.fft);
-        fft.process(&mut state.complex_buffer);
+        let VisualizerState {
+            ref mut complex_buffer,
+            ref mut scratch_buffer,
+            ..
+        } = *state;
+        fft.process_with_scratch(complex_buffer, scratch_buffer);
 
         let half_size = FFT_SIZE / 2;
         let sample_rate = state.sample_rate as f32;
@@ -190,7 +229,8 @@ impl VisualizerBridge {
             state.peak_values[b] = next_peak.clamp(0.0, 1.0);
         }
 
-        (state.band_values.clone(), state.peak_values.clone())
+        out_bands.copy_from_slice(&state.band_values[..NUM_BANDS]);
+        out_peaks.copy_from_slice(&state.peak_values[..NUM_BANDS]);
     }
 }
 

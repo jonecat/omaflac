@@ -4,7 +4,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use crossbeam_channel::{Receiver, Sender};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -33,6 +33,7 @@ pub struct PreloadedTrack {
     pub track_id: u32,
     pub sample_rate: u32,
     pub channels: usize,
+    pub preload_cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +70,7 @@ pub struct PlayerHandle {
     current_track: Arc<std::sync::Mutex<Option<Track>>>,
     elapsed_nanos: Arc<AtomicU64>,
     total_duration_secs: Arc<AtomicU64>,
-    volume: Arc<std::sync::Mutex<f32>>,
+    volume: Arc<AtomicU32>,
     visualizer: VisualizerBridge,
 }
 
@@ -82,7 +83,7 @@ impl PlayerHandle {
         let current_track = Arc::new(std::sync::Mutex::new(None));
         let elapsed_nanos = Arc::new(AtomicU64::new(0));
         let total_duration_secs = Arc::new(AtomicU64::new(0));
-        let volume = Arc::new(std::sync::Mutex::new(0.8f32));
+        let volume = Arc::new(AtomicU32::new(0.8f32.to_bits()));
         let visualizer = VisualizerBridge::new(44100);
 
         let worker = PlayerWorker {
@@ -148,14 +149,12 @@ impl PlayerHandle {
 
     pub fn set_volume(&self, vol: f32) {
         let clamped = vol.clamp(0.0, 1.5);
-        if let Ok(mut v) = self.volume.lock() {
-            *v = clamped;
-        }
+        self.volume.store(clamped.to_bits(), Ordering::Relaxed);
         self.command_tx.send(PlayerCommand::SetVolume(clamped)).ok();
     }
 
     pub fn volume(&self) -> f32 {
-        self.volume.lock().map(|v| *v).unwrap_or(0.8)
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
 
     pub fn state(&self) -> PlaybackState {
@@ -190,13 +189,15 @@ struct PlayerWorker {
     current_track: Arc<std::sync::Mutex<Option<Track>>>,
     elapsed_nanos: Arc<AtomicU64>,
     total_duration_secs: Arc<AtomicU64>,
-    volume: Arc<std::sync::Mutex<f32>>,
+    volume: Arc<AtomicU32>,
     visualizer: VisualizerBridge,
 }
 
 struct StreamState {
     data: Vec<u8>,
     total_len: u64,
+    read_pos: u64,
+    seek_wait_target: Option<u64>,
     is_complete: bool,
     error: Option<String>,
 }
@@ -209,7 +210,8 @@ pub struct SharedStream {
 
 impl SharedStream {
     pub fn open(path: &std::path::Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        let mut file = File::open(path)?;
+        let actual_path = crate::audio::decoder::playable_pcm_path(path)?;
+        let mut file = File::open(&actual_path)?;
         let total_len = file.metadata()?.len();
 
         let initial_cap = (total_len as usize).min(128 * 1024 * 1024);
@@ -234,6 +236,8 @@ impl SharedStream {
             std::sync::Mutex::new(StreamState {
                 data,
                 total_len,
+                read_pos: 0,
+                seek_wait_target: None,
                 is_complete,
                 error: None,
             }),
@@ -248,10 +252,25 @@ impl SharedStream {
             std::thread::Builder::new()
                 .name("omaflac-preload".into())
                 .spawn(move || {
+                    const READ_AHEAD_WATERMARK: u64 = 12 * 1024 * 1024;
                     let mut chunk = vec![0u8; 512 * 1024];
                     loop {
                         if cancel_clone.load(Ordering::Relaxed) {
                             break;
+                        }
+                        let should_throttle = {
+                            let (lock, _) = &*inner_clone;
+                            if let Ok(state) = lock.lock() {
+                                let buffered = state.data.len() as u64;
+                                state.seek_wait_target.is_none()
+                                    && buffered > state.read_pos.saturating_add(READ_AHEAD_WATERMARK)
+                            } else {
+                                false
+                            }
+                        };
+                        if should_throttle {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
                         }
                         match std::io::Read::read(&mut bg_file, &mut chunk) {
                             Ok(0) => {
@@ -313,6 +332,7 @@ impl std::io::Read for SharedStream {
                 let count = (state.data.len() - start).min(buf.len());
                 buf[..count].copy_from_slice(&state.data[start..start + count]);
                 self.pos += count as u64;
+                state.read_pos = self.pos;
                 return Ok(count);
             }
 
@@ -348,13 +368,16 @@ impl std::io::Seek for SharedStream {
         }
 
         let target = target_pos as u64;
+        state.seek_wait_target = Some(target);
 
         while target > state.data.len() as u64 && !state.is_complete && !self.cancel.load(Ordering::Relaxed) {
-            if let Some(ref e) = state.error {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, e.clone()));
+            if let Some(err_msg) = state.error.clone() {
+                state.seek_wait_target = None;
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, err_msg));
             }
             state = cvar.wait(state).unwrap();
         }
+        state.seek_wait_target = None;
 
         if self.cancel.load(Ordering::Relaxed) {
             return Err(std::io::Error::new(
@@ -364,6 +387,7 @@ impl std::io::Seek for SharedStream {
         }
 
         self.pos = target;
+        state.read_pos = self.pos;
         Ok(self.pos)
     }
 }
@@ -418,6 +442,7 @@ impl PlayerWorker {
         let current_track_clone = Arc::clone(&self.current_track);
         let event_tx_clone = self.event_tx.clone();
         let visualizer_clone = self.visualizer.clone();
+        let volume_clone = Arc::clone(&self.volume);
 
         let err_tx = self.event_tx.clone();
         let stream = match config.sample_format() {
@@ -428,12 +453,13 @@ impl PlayerWorker {
                         data.fill(0.0);
                         return;
                     }
+                    let vol = f32::from_bits(volume_clone.load(Ordering::Relaxed));
                     let mut played_samples = 0;
                     for sample in data.iter_mut() {
                         loop {
                             match audio_rx.try_recv() {
                                 Ok(AudioItem::Sample(s)) => {
-                                    *sample = s;
+                                    *sample = s * vol;
                                     played_samples += 1;
                                     break;
                                 }
@@ -532,9 +558,24 @@ impl PlayerWorker {
         let mut pending_preload: Option<(Track, Receiver<anyhow::Result<PreloadedTrack>>, Arc<AtomicBool>)> = None;
         let mut preloaded_next_track: Option<PreloadedTrack> = None;
 
+        let mut pending_cmds: Vec<PlayerCommand> = Vec::with_capacity(8);
+
         loop {
-            // Drain incoming commands
+            // Drain incoming commands and coalesce superseded Play/Stop transitions
+            pending_cmds.clear();
             while let Ok(cmd) = self.command_rx.try_recv() {
+                pending_cmds.push(cmd);
+            }
+            let last_reset_idx = pending_cmds
+                .iter()
+                .rposition(|c| matches!(c, PlayerCommand::Play(_) | PlayerCommand::Stop));
+
+            for (idx, cmd) in pending_cmds.drain(..).enumerate() {
+                if let Some(reset_idx) = last_reset_idx {
+                    if idx < reset_idx && !matches!(cmd, PlayerCommand::SetVolume(_)) {
+                        continue;
+                    }
+                }
                 match cmd {
                     PlayerCommand::Play(track) => {
                         // Cancel previous background preloader threads
@@ -544,7 +585,9 @@ impl PlayerWorker {
                         if let Some((_, _, cancel)) = pending_preload.take() {
                             cancel.store(true, Ordering::Relaxed);
                         }
-                        preloaded_next_track = None;
+                        if let Some(prev_next) = preloaded_next_track.take() {
+                            prev_next.preload_cancel.store(true, Ordering::Relaxed);
+                        }
                         queued_next_track = None;
 
                         let cancel_token = Arc::new(AtomicBool::new(false));
@@ -609,31 +652,19 @@ impl PlayerWorker {
                             if let Some((_, _, cancel)) = pending_preload.take() {
                                 cancel.store(true, Ordering::Relaxed);
                             }
-                            preloaded_next_track = None;
-                            queued_next_track = opt_track.clone();
-
-                            if let Some(track) = opt_track {
-                                let (tx, rx) = crossbeam_channel::bounded(1);
-                                let cancel = Arc::new(AtomicBool::new(false));
-                                let cancel_clone = Arc::clone(&cancel);
-                                let trk = track.clone();
-
-                                std::thread::Builder::new()
-                                    .name("omaflac-next-preload".into())
-                                    .spawn(move || {
-                                        let res = Self::open_track_static(&trk, cancel_clone);
-                                        tx.send(res).ok();
-                                    })
-                                    .ok();
-
-                                pending_preload = Some((track, rx, cancel));
+                            if let Some(prev_next) = preloaded_next_track.take() {
+                                prev_next.preload_cancel.store(true, Ordering::Relaxed);
                             }
+                            // Defer spawning `omaflac-next-preload` until the active track's PCM buffer
+                            // reaches high-water mark so both files do not compete for CIFS/SMB bandwidth at t=0.
+                            queued_next_track = opt_track;
                         }
                     }
                     PlayerCommand::Pause => {
                         if is_playing && !is_paused {
                             is_paused = true;
                             is_stream_paused.store(true, Ordering::Relaxed);
+                            self.visualizer.clear();
                             if let Ok(mut st) = self.state.lock() {
                                 *st = PlaybackState::Paused;
                             }
@@ -675,7 +706,9 @@ impl PlayerWorker {
                         if let Some((_, _, cancel)) = pending_preload.take() {
                             cancel.store(true, Ordering::Relaxed);
                         }
-                        preloaded_next_track = None;
+                        if let Some(prev_next) = preloaded_next_track.take() {
+                            prev_next.preload_cancel.store(true, Ordering::Relaxed);
+                        }
                         queued_next_track = None;
                         active_format = None;
                         active_decoder = None;
@@ -741,9 +774,7 @@ impl PlayerWorker {
                         }
                     }
                     PlayerCommand::SetVolume(vol) => {
-                        if let Ok(mut v) = self.volume.lock() {
-                            *v = vol;
-                        }
+                        self.volume.store(vol.to_bits(), Ordering::Relaxed);
                     }
                 }
             }
@@ -789,6 +820,26 @@ impl PlayerWorker {
                     }
                 }
             } else if audio_tx.len() > high_water_mark {
+                // Once active track has 6 seconds of decoded PCM buffered, kick off next-track preload
+                if preloaded_next_track.is_none() && pending_preload.is_none() {
+                    if let Some(ref track) = queued_next_track {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let cancel_clone = Arc::clone(&cancel);
+                        let trk = track.clone();
+
+                        std::thread::Builder::new()
+                            .name("omaflac-next-preload".into())
+                            .spawn(move || {
+                                let res = Self::open_track_static(&trk, cancel_clone);
+                                tx.send(res).ok();
+                            })
+                            .ok();
+
+                        pending_preload = Some((track.clone(), rx, cancel));
+                    }
+                }
+
                 // Deep buffer filled (6 seconds), throttle decode loop to keep CPU near zero
                 std::thread::sleep(Duration::from_millis(15));
                 continue;
@@ -809,10 +860,20 @@ impl PlayerWorker {
                             if let Ok(Ok(preloaded)) = rx.recv_timeout(Duration::from_millis(300)) {
                                 preloaded_next_track = Some(preloaded);
                             }
+                        } else if let Some(ref trk) = queued_next_track {
+                            // Short track (<6s) reached EOF before high-water mark triggered background preload
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            if let Ok(preloaded) = Self::open_track_static(trk, cancel) {
+                                preloaded_next_track = Some(preloaded);
+                            }
                         }
                     }
 
                     if let Some(next) = preloaded_next_track.take() {
+                        if let Some(prev_cancel) = active_preload_cancel.take() {
+                            prev_cancel.store(true, Ordering::Relaxed);
+                        }
+                        active_preload_cancel = Some(next.preload_cancel);
                         queued_next_track = None;
 
                         // Insert gapless boundary marker into audio ring buffer
@@ -902,14 +963,12 @@ impl PlayerWorker {
             buf.copy_interleaved_ref(decoded);
             let samples = buf.samples();
 
-            let current_vol = self.volume.lock().map(|v| *v).unwrap_or(0.8);
             let in_channels = active_track_channels.max(1);
 
             // Channel adapt, resample if needed, and push to ring buffer
             if (resample_ratio - 1.0).abs() < 0.001 && in_channels == channels {
                 for &s in samples {
-                    let out_s = s * current_vol;
-                    audio_tx.send(AudioItem::Sample(out_s)).ok();
+                    audio_tx.send(AudioItem::Sample(s)).ok();
                 }
             } else {
                 let num_frames = samples.len() / in_channels;
@@ -940,15 +999,12 @@ impl PlayerWorker {
                         let s_left = l0 + (l1 - l0) * frac;
                         let s_right = r0 + (r1 - r0) * frac;
 
-                        let out_left = s_left * current_vol;
-                        let out_right = s_right * current_vol;
-
                         if channels == 1 {
-                            let mono = (out_left + out_right) * 0.5;
+                            let mono = (s_left + s_right) * 0.5;
                             audio_tx.send(AudioItem::Sample(mono)).ok();
                         } else {
-                            audio_tx.send(AudioItem::Sample(out_left)).ok();
-                            audio_tx.send(AudioItem::Sample(out_right)).ok();
+                            audio_tx.send(AudioItem::Sample(s_left)).ok();
+                            audio_tx.send(AudioItem::Sample(s_right)).ok();
                             for _ in 2..channels {
                                 audio_tx.send(AudioItem::Sample(0.0)).ok();
                             }
@@ -968,15 +1024,27 @@ impl PlayerWorker {
         track: &Track,
         cancel: Arc<AtomicBool>,
     ) -> anyhow::Result<PreloadedTrack> {
-        let stream = SharedStream::open(&track.path, cancel)?;
+        let actual_path = crate::audio::decoder::playable_pcm_path(&track.path)?;
+        let file_len = std::fs::metadata(&actual_path).map(|m| m.len()).unwrap_or(0);
         let mss_opts = symphonia::core::io::MediaSourceStreamOptions {
             buffer_len: 512 * 1024,
         };
-        let mss = MediaSourceStream::new(Box::new(stream), mss_opts);
+        let mss = if file_len > 128 * 1024 * 1024 {
+            let file = File::open(&actual_path)?;
+            MediaSourceStream::new(Box::new(file), mss_opts)
+        } else {
+            let stream = SharedStream::open(&track.path, Arc::clone(&cancel))?;
+            MediaSourceStream::new(Box::new(stream), mss_opts)
+        };
 
         let mut hint = Hint::new();
-        if let Some(ext) = track.path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
+        let hint_ext = if crate::audio::decoder::is_custom_format(&track.path) {
+            "wav"
+        } else {
+            track.path.extension().and_then(|e| e.to_str()).unwrap_or("")
+        };
+        if !hint_ext.is_empty() {
+            hint.with_extension(hint_ext);
         }
 
         let fmt_opts: FormatOptions = Default::default();
@@ -1003,6 +1071,7 @@ impl PlayerWorker {
             track_id: trk_id,
             sample_rate,
             channels,
+            preload_cancel: cancel,
         })
     }
 

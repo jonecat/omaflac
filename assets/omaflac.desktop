@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=OmaFLAC
+GenericName=Audiophile Music Player
+Comment=Audiophile desktop music player built in pure Rust for Omarchy Linux
+Exec=omaflac %U
+Icon=omaflac
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;GTK;
+MimeType=audio/flac;audio/x-flac;audio/mp3;audio/mpeg;audio/ogg;audio/wav;audio/x-wav;audio/x-aiff;audio/aac;audio/mp4;audio/x-m4a;audio/x-alac;audio/x-ape;audio/x-dsd;audio/dsf;audio/dff;
+Keywords=audio;music;player;flac;dsd;ape;audiophile;omarchy;hi-res;lossless;
+StartupNotify=true
+StartupWMClass=io.github.jonecat.omaflac

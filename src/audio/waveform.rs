@@ -9,7 +9,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-pub const DEFAULT_WAVEFORM_BINS: usize = 512;
+pub const DEFAULT_WAVEFORM_BINS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct WaveformData {
@@ -53,12 +53,18 @@ impl WaveformData {
         num_bins: usize,
         cancel_token: Arc<AtomicBool>,
     ) -> Option<Vec<f32>> {
-        let file = File::open(path).ok()?;
+        let actual_path = crate::audio::decoder::playable_pcm_path(path).unwrap_or_else(|_| path.to_path_buf());
+        let file = File::open(&actual_path).ok()?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
+        let hint_ext = if crate::audio::decoder::is_custom_format(path) {
+            "wav"
+        } else {
+            path.extension().and_then(|e| e.to_str()).unwrap_or("")
+        };
+        if !hint_ext.is_empty() {
+            hint.with_extension(hint_ext);
         }
 
         let meta_opts: MetadataOptions = Default::default();

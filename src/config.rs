@@ -39,6 +39,30 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default = "default_show_lyrics")]
     pub show_lyrics: bool,
+    #[serde(default = "default_lyrics_scale")]
+    pub lyrics_scale: f32,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: i32,
+    #[serde(default = "default_artists_col_width")]
+    pub artists_col_width: i32,
+    #[serde(default = "default_albums_col_width")]
+    pub albums_col_width: i32,
+}
+
+fn default_sidebar_width() -> i32 {
+    220
+}
+
+fn default_artists_col_width() -> i32 {
+    220
+}
+
+fn default_albums_col_width() -> i32 {
+    240
+}
+
+fn default_lyrics_scale() -> f32 {
+    1.0
 }
 
 fn default_visualizer_fps() -> u64 {
@@ -77,6 +101,10 @@ impl Default for AppConfig {
             visualizer_fps: 60,
             theme: default_theme(),
             show_lyrics: true,
+            lyrics_scale: 1.0,
+            sidebar_width: default_sidebar_width(),
+            artists_col_width: default_artists_col_width(),
+            albums_col_width: default_albums_col_width(),
         }
     }
 }
@@ -104,8 +132,29 @@ impl AppConfig {
 
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::config_path();
-        let file = std::fs::File::create(path)?;
-        serde_json::to_writer_pretty(file, self)?;
+        Self::write_atomic(&path, self)
+    }
+
+    pub fn save_async(&self) {
+        let snapshot = self.clone();
+        std::thread::Builder::new()
+            .name("omaflac-cfg-save".into())
+            .spawn(move || {
+                let _ = snapshot.save();
+            })
+            .ok();
+    }
+
+    fn write_atomic(path: &std::path::Path, cfg: &Self) -> anyhow::Result<()> {
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path)?;
+            let mut writer = std::io::BufWriter::with_capacity(8 * 1024, file);
+            serde_json::to_writer_pretty(&mut writer, cfg)?;
+            use std::io::Write;
+            writer.flush()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 }

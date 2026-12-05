@@ -1,338 +1,618 @@
-use crate::library::scanner::Scanner;
 use crate::library::track::Track;
-use crate::ui::theme::OmarchyTheme;
+use crossbeam_channel::Sender;
+use gtk::prelude::*;
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{StatefulWidget, Widget};
-use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::StatefulImage;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-pub const SPINNER_CHARS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+type UiCallbackMap = HashMap<u64, Box<dyn FnOnce()>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ArtSize {
-    Full,
-    Thumb,
+thread_local! {
+    static UI_CALLBACKS: RefCell<UiCallbackMap> = RefCell::new(HashMap::new());
+    static TEXTURE_CACHE: RefCell<HashMap<(PathBuf, i32, i32), gdk4::Texture>> = RefCell::new(HashMap::new());
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArtRenderResult {
-    Rendered,
-    Loading,
-    NotFound,
+static NEXT_UI_CB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ART_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+static CACHE_DIR_LOCK: OnceLock<PathBuf> = OnceLock::new();
+static DIR_COVER_CACHE: OnceLock<RwLock<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+static CACHED_JPG_IDS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static NO_ARTWORK_PATHS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static ACTIVE_ART_REQS: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+static ARTWORK_POOL: OnceLock<Sender<ArtworkJob>> = OnceLock::new();
+
+enum MemoryPathLookup {
+    Hit(PathBuf),
+    KnownMissing,
+    Unknown,
 }
 
-#[derive(Clone)]
-pub struct ArtworkCache {
-    picker: Arc<Mutex<Picker>>,
-    images: Arc<Mutex<HashMap<PathBuf, Option<Arc<image::DynamicImage>>>>>,
-    in_flight: Arc<Mutex<HashSet<PathBuf>>>,
-    protocols: Arc<Mutex<HashMap<(PathBuf, ArtSize), StatefulProtocol>>>,
+struct UiDispatchGuard {
+    main_ctx: gtk::glib::MainContext,
+    cb_id: u64,
 }
 
-impl Default for ArtworkCache {
-    fn default() -> Self {
-        // Query terminal stdio for graphics capabilities (Ghostty Kitty protocol / Sixel / Halfblocks)
-        let mut options = ratatui_image::picker::cap_parser::QueryStdioOptions::default();
-        options.timeout = std::time::Duration::from_millis(100);
-        let picker = Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| {
-            let mut p = Picker::halfblocks();
-            let is_kitty_compat = std::env::var("GHOSTTY_RESOURCES_DIR").is_ok()
-                || std::env::var("TERM_PROGRAM").map(|v| v.contains("ghostty") || v.contains("kitty")).unwrap_or(false)
-                || std::env::var("TERM").map(|t| t.contains("kitty") || t.contains("ghostty")).unwrap_or(false)
-                || std::env::var("KITTY_WINDOW_ID").is_ok();
-            if is_kitty_compat {
-                p.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+impl Drop for UiDispatchGuard {
+    fn drop(&mut self) {
+        let cb_id = self.cb_id;
+        self.main_ctx.invoke(move || {
+            let cb = UI_CALLBACKS.with(|map| map.borrow_mut().remove(&cb_id));
+            if let Some(f) = cb {
+                f();
             }
-            p
         });
-        Self {
-            picker: Arc::new(Mutex::new(picker)),
-            images: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
-            protocols: Arc::new(Mutex::new(HashMap::new())),
-        }
     }
 }
 
-impl ArtworkCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Runs blocking work on a background thread and invokes a non-`Send` UI closure on the GTK main thread
+/// upon completion with zero polling timers.
+pub fn spawn_blocking_ui<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    on_done: impl FnOnce(T) + 'static,
+) {
+    let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let cb_id = NEXT_UI_CB_ID.fetch_add(1, Ordering::Relaxed);
+    let slot_for_ui = Arc::clone(&result_slot);
 
-    pub fn is_loading(&self, path: &Path) -> bool {
-        if let Ok(flight) = self.in_flight.lock() {
-            flight.contains(path)
-        } else {
-            false
+    UI_CALLBACKS.with(|map| {
+        map.borrow_mut().insert(
+            cb_id,
+            Box::new(move || {
+                if let Ok(mut guard) = slot_for_ui.lock() {
+                    if let Some(val) = guard.take() {
+                        on_done(val);
+                    }
+                }
+            }),
+        );
+    });
+
+    let main_ctx = gtk::glib::MainContext::ref_thread_default();
+    let spawn_res = std::thread::Builder::new()
+        .name("omaflac-bg-task".into())
+        .spawn(move || {
+            let _dispatch = UiDispatchGuard { main_ctx, cb_id };
+            let val = work();
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some(val);
+            }
+        });
+
+    if spawn_res.is_err() {
+        UI_CALLBACKS.with(|map| {
+            map.borrow_mut().remove(&cb_id);
+        });
+    }
+}
+
+struct DecodedPixels {
+    path: PathBuf,
+    bytes: gtk::glib::Bytes,
+    has_alpha: bool,
+    bits_per_sample: i32,
+    width: i32,
+    height: i32,
+    rowstride: i32,
+}
+
+impl DecodedPixels {
+    fn from_pixbuf(path: PathBuf, pb: gdk_pixbuf::Pixbuf) -> Self {
+        Self {
+            path,
+            bytes: pb.read_pixel_bytes(),
+            has_alpha: pb.has_alpha(),
+            bits_per_sample: pb.bits_per_sample(),
+            width: pb.width(),
+            height: pb.height(),
+            rowstride: pb.rowstride(),
         }
     }
 
-    pub fn thumb_width_for_height(&self, height_rows: u16) -> u16 {
-        if let Ok(picker) = self.picker.lock() {
-            let fs = picker.font_size();
-            if fs.width > 0 && fs.height > 0 {
-                let target_px = (height_rows as u32) * (fs.height as u32);
-                let cols = (target_px + fs.width as u32 - 1) / (fs.width as u32);
-                return (cols as u16).max(height_rows * 2);
+    fn into_texture(self) -> (PathBuf, gdk4::Texture) {
+        let pb = gdk_pixbuf::Pixbuf::from_bytes(
+            &self.bytes,
+            gdk_pixbuf::Colorspace::Rgb,
+            self.has_alpha,
+            self.bits_per_sample,
+            self.width,
+            self.height,
+            self.rowstride,
+        );
+        (self.path, gdk4::Texture::for_pixbuf(&pb))
+    }
+}
+
+struct ArtworkJob {
+    widget_key: usize,
+    req_id: u64,
+    track: Track,
+    fast_path: Option<PathBuf>,
+    width: i32,
+    height: i32,
+    probe_embedded: bool,
+    cb_id: u64,
+    result_slot: Arc<Mutex<Option<Option<DecodedPixels>>>>,
+    main_ctx: gtk::glib::MainContext,
+}
+
+fn dir_cover_cache() -> &'static RwLock<HashMap<PathBuf, Option<PathBuf>>> {
+    DIR_COVER_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cached_jpg_ids() -> &'static RwLock<HashSet<String>> {
+    CACHED_JPG_IDS.get_or_init(|| {
+        let mut ids = HashSet::new();
+        let dir = ArtworkManager::cache_dir();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("jpg") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        ids.insert(stem.to_string());
+                    }
+                }
             }
         }
-        height_rows * 2 + 1
+        RwLock::new(ids)
+    })
+}
+
+fn no_artwork_paths() -> &'static RwLock<HashSet<PathBuf>> {
+    NO_ARTWORK_PATHS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn active_art_reqs() -> &'static Mutex<HashMap<usize, u64>> {
+    ACTIVE_ART_REQS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_req_current(widget_key: usize, req_id: u64) -> bool {
+    active_art_reqs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&widget_key).copied())
+        == Some(req_id)
+}
+
+fn artwork_pool_sender() -> &'static Sender<ArtworkJob> {
+    ARTWORK_POOL.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::unbounded::<ArtworkJob>();
+        for idx in 0..2 {
+            let rx_clone = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("omaflac-artwork-{}", idx))
+                .spawn(move || {
+                    while let Ok(job) = rx_clone.recv() {
+                        let _dispatch = UiDispatchGuard {
+                            main_ctx: job.main_ctx.clone(),
+                            cb_id: job.cb_id,
+                        };
+                        if !is_req_current(job.widget_key, job.req_id) {
+                            continue;
+                        }
+                        let resolved_path = job.fast_path.or_else(|| {
+                            if job.probe_embedded {
+                                ArtworkManager::get_artwork_path(&job.track)
+                            } else {
+                                ArtworkManager::get_fast_artwork_path(&job.track)
+                            }
+                        });
+                        if !is_req_current(job.widget_key, job.req_id) {
+                            continue;
+                        }
+                        let decoded = resolved_path.and_then(|path| {
+                            gdk_pixbuf::Pixbuf::from_file_at_scale(
+                                &path,
+                                job.width,
+                                job.height,
+                                true,
+                            )
+                            .ok()
+                            .map(|pb| DecodedPixels::from_pixbuf(path, pb))
+                        });
+                        if let Ok(mut guard) = job.result_slot.lock() {
+                            *guard = Some(decoded);
+                        }
+                    }
+                })
+                .ok();
+        }
+        tx
+    })
+}
+
+pub struct ArtworkManager;
+
+impl ArtworkManager {
+    pub fn cache_dir() -> PathBuf {
+        CACHE_DIR_LOCK
+            .get_or_init(|| {
+                let mut dir = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
+                dir.push("omaflac");
+                dir.push("artwork");
+                let _ = fs::create_dir_all(&dir);
+                dir
+            })
+            .clone()
     }
 
-    pub fn render_track_artwork(
-        &self,
-        track: &Track,
-        size: ArtSize,
-        area: Rect,
-        buf: &mut Buffer,
-    ) -> ArtRenderResult {
-        let resize_mode = match size {
-            ArtSize::Thumb => ratatui_image::Resize::Scale(Some(ratatui_image::FilterType::CatmullRom)),
-            ArtSize::Full => ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::CatmullRom)),
+    /// Invalidates cached artwork state for a track after metadata/cover edits.
+    pub fn invalidate_track(track_id: &str, track_path: &Path) {
+        let cached_file = Self::cache_dir().join(format!("{}.jpg", track_id));
+        let _ = fs::remove_file(&cached_file);
+
+        if let Some(lock) = CACHED_JPG_IDS.get() {
+            if let Ok(mut set) = lock.write() {
+                set.remove(track_id);
+            }
+        }
+        if let Ok(mut set) = no_artwork_paths().write() {
+            set.remove(track_path);
+        }
+        if let Some(parent) = track_path.parent() {
+            if let Ok(mut dir_map) = dir_cover_cache().write() {
+                dir_map.remove(parent);
+            }
+        }
+        TEXTURE_CACHE.with(|cache| {
+            cache.borrow_mut().retain(|(p, _, _), _| p != &cached_file);
+        });
+    }
+
+    /// Pure in-memory lookup with zero filesystem syscalls (safe for the GTK4 main thread even on CIFS/NFS).
+    fn peek_fast_artwork_in_memory(track: &Track, probe_embedded: bool) -> MemoryPathLookup {
+        let (Some(cache_dir), Some(jpg_lock)) = (CACHE_DIR_LOCK.get(), CACHED_JPG_IDS.get()) else {
+            return MemoryPathLookup::Unknown;
         };
 
-        // 1. Check if resize protocol already exists in cache
-        if let Ok(mut protos) = self.protocols.lock() {
-            if let Some(proto) = protos.get_mut(&(track.path.clone(), size)) {
-                let widget = StatefulImage::default().resize(resize_mode);
-                widget.render(area, buf, proto);
-                return ArtRenderResult::Rendered;
-            }
+        let in_jpg_cache = jpg_lock
+            .read()
+            .ok()
+            .map(|s| s.contains(&track.id))
+            .unwrap_or(false);
+        if in_jpg_cache {
+            return MemoryPathLookup::Hit(cache_dir.join(format!("{}.jpg", track.id)));
         }
 
-        // 2. Check if decoded image is already cached in memory
-        let cached_image = {
-            if let Ok(img_map) = self.images.lock() {
-                img_map.get(&track.path).cloned()
+        if let Some(parent) = track.path.parent() {
+            let dir_entry = DIR_COVER_CACHE
+                .get()
+                .and_then(|l| l.read().ok())
+                .and_then(|m| m.get(parent).cloned());
+            match dir_entry {
+                Some(Some(cover_path)) => MemoryPathLookup::Hit(cover_path),
+                Some(None) => {
+                    if !probe_embedded {
+                        MemoryPathLookup::KnownMissing
+                    } else {
+                        let known_no_embedded = NO_ARTWORK_PATHS
+                            .get()
+                            .and_then(|l| l.read().ok())
+                            .map(|neg| neg.contains(&track.path))
+                            .unwrap_or(false);
+                        if known_no_embedded {
+                            MemoryPathLookup::KnownMissing
+                        } else {
+                            MemoryPathLookup::Unknown
+                        }
+                    }
+                }
+                None => MemoryPathLookup::Unknown,
+            }
+        } else if !probe_embedded {
+            MemoryPathLookup::KnownMissing
+        } else {
+            MemoryPathLookup::Unknown
+        }
+    }
+
+    /// Fast artwork lookup (runs on background threads): checks indexed cached JPGs and single-`read_dir` folder covers.
+    pub fn get_fast_artwork_path(track: &Track) -> Option<PathBuf> {
+        let in_cache = cached_jpg_ids()
+            .read()
+            .ok()
+            .map(|s| s.contains(&track.id))
+            .unwrap_or(false);
+        if in_cache {
+            return Some(Self::cache_dir().join(format!("{}.jpg", track.id)));
+        }
+
+        // Check directory for folder cover (single read_dir cached per directory — CIFS/SMB friendly)
+        if let Some(parent) = track.path.parent() {
+            if let Ok(cache) = dir_cover_cache().read() {
+                if let Some(found) = cache.get(parent) {
+                    return found.clone();
+                }
+            }
+
+            let candidates = [
+                "cover.jpg",
+                "folder.jpg",
+                "front.jpg",
+                "cover.png",
+                "folder.png",
+                "AlbumArtSmall.jpg",
+            ];
+            let resolved = if let Ok(entries) = fs::read_dir(parent) {
+                let names: HashSet<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                candidates
+                    .iter()
+                    .find(|&&cand| names.contains(cand))
+                    .map(|cand| parent.join(cand))
             } else {
                 None
-            }
-        };
+            };
 
-        match cached_image {
-            Some(Some(arc_image)) => {
-                // Decoded image is in memory: create protocol for this size
-                if let Ok(picker) = self.picker.lock() {
-                    let img_for_proto = if size == ArtSize::Thumb {
-                        let w = arc_image.width();
-                        let h = arc_image.height();
-                        let side = w.min(h);
-                        if side > 0 && w != h {
-                            arc_image.crop_imm((w - side) / 2, (h - side) / 2, side, side)
-                        } else {
-                            (*arc_image).clone()
-                        }
-                    } else {
-                        (*arc_image).clone()
-                    };
-                    let mut proto = picker.new_resize_protocol(img_for_proto);
-                    let widget = StatefulImage::default().resize(resize_mode);
-                    widget.render(area, buf, &mut proto);
-                    if let Ok(mut protos) = self.protocols.lock() {
-                        protos.insert((track.path.clone(), size), proto);
-                    }
-                    return ArtRenderResult::Rendered;
+            if let Ok(mut cache) = dir_cover_cache().write() {
+                if cache.len() >= 8_192 {
+                    cache.clear();
                 }
-                ArtRenderResult::NotFound
+                cache.insert(parent.to_path_buf(), resolved.clone());
             }
-            Some(None) => {
-                // Already checked and track has no artwork
-                ArtRenderResult::NotFound
-            }
-            None => {
-                // Not in image cache: start asynchronous load in background thread
-                let mut should_spawn = false;
-                if let Ok(mut flight) = self.in_flight.lock() {
-                    if !flight.contains(&track.path) {
-                        flight.insert(track.path.clone());
-                        should_spawn = true;
-                    }
-                }
-
-                if should_spawn {
-                    let path = track.path.clone();
-                    let track_clone = track.clone();
-                    let images_clone = Arc::clone(&self.images);
-                    let in_flight_clone = Arc::clone(&self.in_flight);
-
-                    std::thread::Builder::new()
-                        .name("art-loader".into())
-                        .spawn(move || {
-                            let maybe_img = Self::load_image_for_track(&track_clone).map(Arc::new);
-                            if let Ok(mut map) = images_clone.lock() {
-                                map.insert(path.clone(), maybe_img);
-                            }
-                            if let Ok(mut flight) = in_flight_clone.lock() {
-                                flight.remove(&path);
-                            }
-                        })
-                        .ok();
-                }
-
-                ArtRenderResult::Loading
-            }
-        }
-    }
-
-    pub fn load_image_for_track(track: &Track) -> Option<image::DynamicImage> {
-        // 1. Try embedded tag pictures
-        if let Ok(tagged_file) = Probe::open(&track.path).and_then(|p| p.read()) {
-            let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
-            if let Some(t) = tag {
-                if let Some(pic) = t.pictures().first() {
-                    if let Ok(img) = image::load_from_memory(pic.data()) {
-                        return Some(img);
-                    }
-                }
-            }
-        }
-
-        // 2. Try parent folder covers (cover.jpg, folder.jpg, album.jpg, etc.)
-        if let Some(parent) = track.path.parent() {
-            if let Some(cover_path) = Scanner::find_folder_cover(parent) {
-                if let Ok(img) = image::open(&cover_path) {
-                    return Some(img);
-                }
+            if resolved.is_some() {
+                return resolved;
             }
         }
 
         None
     }
-}
 
-pub struct ArtworkWidget<'a> {
-    track: Option<&'a Track>,
-    cache: &'a ArtworkCache,
-    theme: Option<&'a OmarchyTheme>,
-    size: ArtSize,
-}
-
-impl<'a> ArtworkWidget<'a> {
-    pub fn new(
-        track: Option<&'a Track>,
-        cache: &'a ArtworkCache,
-        theme: Option<&'a OmarchyTheme>,
-    ) -> Self {
-        Self {
-            track,
-            cache,
-            theme,
-            size: ArtSize::Full,
-        }
-    }
-
-    pub fn with_size(mut self, size: ArtSize) -> Self {
-        self.size = size;
-        self
-    }
-}
-
-impl<'a> Widget for ArtworkWidget<'a> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
-            return;
+    /// Full artwork lookup: checks fast cache first, falls back to embedded picture extraction via Lofty
+    pub fn get_artwork_path(track: &Track) -> Option<PathBuf> {
+        if let Some(fast) = Self::get_fast_artwork_path(track) {
+            return Some(fast);
         }
 
-        let bg_color = self
-            .theme
-            .map(|t| t.background)
-            .unwrap_or(Color::Rgb(20, 24, 45));
+        if let Ok(neg) = no_artwork_paths().read() {
+            if neg.contains(&track.path) {
+                return None;
+            }
+        }
 
-        let accent_color = self
-            .theme
-            .map(|t| t.accent)
-            .unwrap_or(Color::Rgb(158, 206, 106));
-
-        let cyan_color = self
-            .theme
-            .map(|t| t.cyan)
-            .unwrap_or(Color::Rgb(125, 207, 255));
-
-        let current_spinner = {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let idx = (ms / 90) as usize % SPINNER_CHARS.len();
-            SPINNER_CHARS[idx]
-        };
-
-        if let Some(track) = self.track {
-            match self.cache.render_track_artwork(track, self.size, area, buf) {
-                ArtRenderResult::Rendered => return,
-                ArtRenderResult::Loading => {
-                    // Draw loading state box with spinner
-                    for y in 0..area.height {
-                        for x in 0..area.width {
-                            let cell = &mut buf[(area.left() + x, area.top() + y)];
-                            cell.set_symbol(" ");
-                            cell.set_bg(bg_color);
+        // Fallback: extract embedded picture via Lofty and write to disk cache
+        let cached_file = Self::cache_dir().join(format!("{}.jpg", track.id));
+        if let Ok(tagged_file) = Probe::open(&track.path).and_then(|p| p.read()) {
+            if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
+                if let Some(pic) = tag.pictures().first() {
+                    let data = pic.data();
+                    if let Ok(mut out) = File::create(&cached_file) {
+                        if out.write_all(data).is_ok() {
+                            if let Ok(mut ids) = cached_jpg_ids().write() {
+                                if ids.len() >= 65_536 {
+                                    ids.clear();
+                                }
+                                ids.insert(track.id.clone());
+                            }
+                            return Some(cached_file);
                         }
                     }
+                }
+            }
+        }
 
-                    let center_y = area.top() + area.height / 2;
-                    let center_x = area.left() + area.width / 2;
+        if let Ok(mut neg) = no_artwork_paths().write() {
+            if neg.len() >= 32_768 {
+                neg.clear();
+            }
+            neg.insert(track.path.clone());
+        }
 
-                    if self.size == ArtSize::Thumb {
-                        if center_x < area.right() && center_y < area.bottom() {
-                            buf.set_string(
-                                center_x.saturating_sub(1),
-                                center_y,
-                                format!("{} ♪", current_spinner),
-                                Style::default().fg(cyan_color).add_modifier(Modifier::BOLD),
-                            );
-                        }
-                    } else {
-                        // Full artwork loading box
-                        let spin_str = format!("{}  Loading Album Artwork...", current_spinner);
-                        let msg_x = center_x.saturating_sub(spin_str.chars().count() as u16 / 2);
-                        if msg_x < area.right() && center_y < area.bottom() {
-                            buf.set_string(
-                                msg_x,
-                                center_y,
-                                &spin_str,
-                                Style::default().fg(cyan_color).add_modifier(Modifier::BOLD),
-                            );
-                        }
-                    }
+        None
+    }
+
+    pub fn load_pixbuf_fast(track: &Track, width: i32, height: i32) -> Option<gdk_pixbuf::Pixbuf> {
+        let path = Self::get_fast_artwork_path(track)?;
+        gdk_pixbuf::Pixbuf::from_file_at_scale(path, width, height, true).ok()
+    }
+
+    pub fn load_pixbuf(track: &Track, width: i32, height: i32) -> Option<gdk_pixbuf::Pixbuf> {
+        let path = Self::get_artwork_path(track)?;
+        gdk_pixbuf::Pixbuf::from_file_at_scale(path, width, height, true).ok()
+    }
+
+    fn get_cached_texture(path: &Path, width: i32, height: i32) -> Option<gdk4::Texture> {
+        TEXTURE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&(path.to_path_buf(), width, height))
+                .cloned()
+        })
+    }
+
+    fn insert_cached_texture(path: PathBuf, width: i32, height: i32, texture: gdk4::Texture) {
+        TEXTURE_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= 2_048 {
+                map.clear();
+            }
+            map.insert((path, width, height), texture);
+        });
+    }
+
+    /// Asynchronously loads scaled album art into a `gtk::Picture` using the in-memory GPU texture cache
+    /// and a bounded background worker pool. Safe for recycled virtualized list items.
+    pub fn load_into_picture_async(
+        picture: &gtk::Picture,
+        track: &Track,
+        width: i32,
+        height: i32,
+        probe_embedded: bool,
+    ) {
+        let widget_key = picture.upcast_ref::<gtk::Widget>().as_ptr() as usize;
+        let req_id = NEXT_ART_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = active_art_reqs().lock() {
+            if map.len() >= 16_384 {
+                map.clear();
+            }
+            map.insert(widget_key, req_id);
+        }
+
+        let fast_path = match Self::peek_fast_artwork_in_memory(track, probe_embedded) {
+            MemoryPathLookup::Hit(path) => {
+                if let Some(tex) = Self::get_cached_texture(&path, width, height) {
+                    picture.set_paintable(Some(&tex));
                     return;
                 }
-                ArtRenderResult::NotFound => {
-                    // Fallthrough to placeholder below
-                }
+                Some(path)
             }
-        }
-
-        // Placeholder artwork if no cover art is found or no track selected
-        for y in 0..area.height {
-            for x in 0..area.width {
-                let cell = &mut buf[(area.left() + x, area.top() + y)];
-                cell.set_symbol(" ");
-                cell.set_bg(bg_color);
+            MemoryPathLookup::KnownMissing => {
+                picture.set_paintable(gtk::gdk::Paintable::NONE);
+                return;
             }
-        }
+            MemoryPathLookup::Unknown => None,
+        };
 
-        // Draw decorative vinyl/note icon in center of placeholder
-        let center_x = area.left() + area.width / 2;
-        let center_y = area.top() + area.height / 2;
-        if center_x < area.right() && center_y < area.bottom() {
-            let note = if self.size == ArtSize::Thumb { "♫" } else { "♪  No Art  ♪" };
-            let note_x = center_x.saturating_sub(note.chars().count() as u16 / 2);
-            buf.set_string(
-                note_x,
-                center_y,
-                note,
-                Style::default().fg(accent_color),
+        picture.set_paintable(gtk::gdk::Paintable::NONE);
+
+        let weak_pic = picture.downgrade();
+        let result_slot: Arc<Mutex<Option<Option<DecodedPixels>>>> = Arc::new(Mutex::new(None));
+        let slot_for_ui = Arc::clone(&result_slot);
+        let cb_id = NEXT_UI_CB_ID.fetch_add(1, Ordering::Relaxed);
+
+        UI_CALLBACKS.with(|map| {
+            map.borrow_mut().insert(
+                cb_id,
+                Box::new(move || {
+                    if !is_req_current(widget_key, req_id) {
+                        return;
+                    }
+                    let decoded = slot_for_ui.lock().ok().and_then(|mut g| g.take()).flatten();
+                    if let Some(pic) = weak_pic.upgrade() {
+                        if let Some(dp) = decoded {
+                            let tex = Self::get_cached_texture(&dp.path, width, height)
+                                .unwrap_or_else(|| {
+                                    let (path, t) = dp.into_texture();
+                                    Self::insert_cached_texture(path, width, height, t.clone());
+                                    t
+                                });
+                            pic.set_paintable(Some(&tex));
+                        } else {
+                            pic.set_paintable(gtk::gdk::Paintable::NONE);
+                        }
+                    }
+                }),
             );
+        });
+
+        let job = ArtworkJob {
+            widget_key,
+            req_id,
+            track: track.clone(),
+            fast_path,
+            width,
+            height,
+            probe_embedded,
+            cb_id,
+            result_slot,
+            main_ctx: gtk::glib::MainContext::ref_thread_default(),
+        };
+
+        if artwork_pool_sender().send(job).is_err() {
+            UI_CALLBACKS.with(|map| {
+                map.borrow_mut().remove(&cb_id);
+            });
+        }
+    }
+
+    /// Asynchronously loads scaled album art into a `gtk::Image`, falling back to `fallback_icon`
+    /// while loading or when no artwork exists. Safe for recycled `gtk::ListView` row widgets.
+    pub fn load_into_image_async(
+        image: &gtk::Image,
+        track: &Track,
+        width: i32,
+        height: i32,
+        fallback_icon: &str,
+        fallback_pixel_size: i32,
+        probe_embedded: bool,
+    ) {
+        let widget_key = image.upcast_ref::<gtk::Widget>().as_ptr() as usize;
+        let req_id = NEXT_ART_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = active_art_reqs().lock() {
+            if map.len() >= 16_384 {
+                map.clear();
+            }
+            map.insert(widget_key, req_id);
+        }
+
+        let fast_path = match Self::peek_fast_artwork_in_memory(track, probe_embedded) {
+            MemoryPathLookup::Hit(path) => {
+                if let Some(tex) = Self::get_cached_texture(&path, width, height) {
+                    image.set_pixel_size(-1);
+                    image.set_paintable(Some(&tex));
+                    return;
+                }
+                Some(path)
+            }
+            MemoryPathLookup::KnownMissing => {
+                image.set_icon_name(Some(fallback_icon));
+                image.set_pixel_size(fallback_pixel_size);
+                return;
+            }
+            MemoryPathLookup::Unknown => None,
+        };
+
+        image.set_icon_name(Some(fallback_icon));
+        image.set_pixel_size(fallback_pixel_size);
+
+        let weak_img = image.downgrade();
+        let fallback_owned = fallback_icon.to_string();
+        let result_slot: Arc<Mutex<Option<Option<DecodedPixels>>>> = Arc::new(Mutex::new(None));
+        let slot_for_ui = Arc::clone(&result_slot);
+        let cb_id = NEXT_UI_CB_ID.fetch_add(1, Ordering::Relaxed);
+
+        UI_CALLBACKS.with(|map| {
+            map.borrow_mut().insert(
+                cb_id,
+                Box::new(move || {
+                    if !is_req_current(widget_key, req_id) {
+                        return;
+                    }
+                    let decoded = slot_for_ui.lock().ok().and_then(|mut g| g.take()).flatten();
+                    if let Some(img) = weak_img.upgrade() {
+                        if let Some(dp) = decoded {
+                            let tex = Self::get_cached_texture(&dp.path, width, height)
+                                .unwrap_or_else(|| {
+                                    let (path, t) = dp.into_texture();
+                                    Self::insert_cached_texture(path, width, height, t.clone());
+                                    t
+                                });
+                            img.set_pixel_size(-1);
+                            img.set_paintable(Some(&tex));
+                        } else {
+                            img.set_icon_name(Some(&fallback_owned));
+                            img.set_pixel_size(fallback_pixel_size);
+                        }
+                    }
+                }),
+            );
+        });
+
+        let job = ArtworkJob {
+            widget_key,
+            req_id,
+            track: track.clone(),
+            fast_path,
+            width,
+            height,
+            probe_embedded,
+            cb_id,
+            result_slot,
+            main_ctx: gtk::glib::MainContext::ref_thread_default(),
+        };
+
+        if artwork_pool_sender().send(job).is_err() {
+            UI_CALLBACKS.with(|map| {
+                map.borrow_mut().remove(&cb_id);
+            });
         }
     }
 }

@@ -108,7 +108,57 @@ fn test_lyrics_cache_and_negative_markers() {
 
     // Clean up test file
     let path = LyricsClient::cache_path(artist, title);
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&path);
+
+    // 4. Transient network/5xx errors must NEVER write a negative marker to disk
+    LyricsClient::write_cache(artist, title, &FetchResult::TransientError);
+    assert!(!path.exists(), "TransientError must not poison lyrics disk cache");
+    assert_eq!(LyricsClient::read_cache(artist, title), None);
+}
+
+#[test]
+fn test_netease_fallback_candidate_matching_and_credit_stripping() {
+    let search_json = r#"{
+        "result": {
+            "songs": [
+                {
+                    "id": 999999,
+                    "name": "Rooster",
+                    "artists": [{"name": "Wrong Tribute Band"}],
+                    "album": {"name": "Covers"},
+                    "duration": 374000
+                },
+                {
+                    "id": 16496938,
+                    "name": "Rooster (Remastered)",
+                    "artists": [{"name": "Alice in Chains"}],
+                    "album": {"name": "Dirt"},
+                    "duration": 374398
+                }
+            ]
+        }
+    }"#;
+
+    let candidates =
+        LyricsClient::select_netease_candidates(search_json, "Alice in Chains", "Rooster", "Dirt", 375);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].0, 16496938);
+
+    let lyric_json = "{\"lrc\":{\"lyric\":\"[00:00.00] 作词 : J. Cantrell\\n[00:01.00] 作曲 : J. Cantrell\\n[00:55.05]Aint\\u00a0found a way to kill me yet\\n[01:02:10]Eyes burn with stinging sweat\\n\"},\"code\":200}";
+    let parsed_res = LyricsClient::parse_netease_lyric(lyric_json, true);
+    match parsed_res {
+        Some(FetchResult::Found(cleaned)) => {
+            assert!(!cleaned.contains("作词"));
+            assert!(!cleaned.contains("作曲"));
+            let synced = SyncedLyrics::from_lrc(&cleaned).expect("Cleaned LRC should parse");
+            assert_eq!(synced.lines.len(), 2);
+            assert_eq!(synced.lines[0].text, "Aint found a way to kill me yet");
+            assert_eq!(synced.lines[0].timestamp, Duration::from_millis(55_050));
+            assert_eq!(synced.lines[1].text, "Eyes burn with stinging sweat");
+            assert_eq!(synced.lines[1].timestamp, Duration::from_millis(62_100));
+        }
+        other => panic!("Expected FetchResult::Found, got {:?}", other),
+    }
 }
 
 #[test]
@@ -167,6 +217,7 @@ fn test_lyrics_manager_local_instant_load() {
         has_cover_art: false,
         file_size: None,
         modified_secs: None,
+        dynamic_range: None,
     };
 
     let mut manager = LyricsManager::new();

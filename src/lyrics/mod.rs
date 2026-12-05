@@ -85,6 +85,16 @@ impl LyricsManager {
                     self.current_status = LyricsStatus::NotFound;
                     return;
                 }
+                FetchResult::TransientError => {}
+            }
+        }
+
+        // 2b. Check embedded LRC tags inside the audio file
+        if let Some(FetchResult::Found(content)) = LyricsClient::check_embedded_lyrics(&track.path) {
+            if let Some(synced) = SyncedLyrics::from_lrc(&content) {
+                LyricsClient::write_cache(&track.artist, &track.title, &FetchResult::Found(content));
+                self.current_status = LyricsStatus::Found(synced);
+                return;
             }
         }
 
@@ -112,7 +122,7 @@ impl LyricsManager {
                     }
                 }
                 FetchResult::Instrumental => LyricsStatus::Instrumental,
-                FetchResult::NotFound => LyricsStatus::NotFound,
+                FetchResult::NotFound | FetchResult::TransientError => LyricsStatus::NotFound,
             };
 
             let _ = sender.send((request_id, track_id, status));

@@ -1,506 +1,518 @@
 use crate::audio::player::PlaybackState;
-use crate::audio::waveform::WaveformData;
+use crate::audio::AudioEngine;
 use crate::config::RepeatMode;
 use crate::library::track::Track;
-use crate::ui::artwork::{ArtSize, ArtworkCache, ArtworkWidget};
-use crate::ui::theme::OmarchyTheme;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, BorderType, Borders, Widget};
+use crate::ui::artwork::ArtworkManager;
+use crate::ui::waveform_widget::WaveformWidget;
+use gtk::prelude::*;
+use gtk::{Adjustment, Box, Button, Label, Orientation, Picture, Scale, ScrolledWindow};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PlayerAction {
-    Previous,
-    TogglePlayPause,
-    Next,
-    ToggleRepeat,
-    ToggleShuffle,
-    Seek(f32),
-    SetVolume(f32),
-    ToggleMute,
-    OpenNowPlaying,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MarqueeState {
+    StartWait(u32),
+    ScrollForward,
+    EndWait(u32),
+    ScrollBackward,
 }
 
-pub struct PlayerClickTarget {
-    pub rect: Rect,
-    pub action: PlayerAction,
+#[allow(dead_code)]
+pub struct PlayerBar {
+    container: Box,
+    cover_image: Picture,
+    title_label: Label,
+    artist_label: Label,
+    format_badge: Label,
+    dr_badge: Button,
+    fav_btn: Button,
+    play_pause_btn: Button,
+    elapsed_label: Label,
+    remaining_label: Label,
+    repeat_btn: Button,
+    shuffle_btn: Button,
+    volume_btn: Button,
+    volume_scale: Scale,
+    title_adjustment: Adjustment,
+    marquee_state: Rc<RefCell<MarqueeState>>,
+    current_track_id: Rc<RefCell<Option<String>>>,
 }
 
-pub struct PlayerBar<'a> {
-    pub current_track: Option<&'a Track>,
-    pub playback_state: PlaybackState,
-    pub elapsed: Duration,
-    pub total_duration: Duration,
-    pub volume: f32,
-    pub is_muted: bool,
-    pub repeat_mode: RepeatMode,
-    pub shuffle: bool,
-    #[allow(dead_code)]
-    pub waveform: Option<&'a WaveformData>,
-    pub artwork_cache: &'a ArtworkCache,
-    pub is_focused: bool,
-    pub theme: &'a OmarchyTheme,
-}
 
-impl<'a> PlayerBar<'a> {
-    pub fn render_with_targets(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-    ) -> Vec<PlayerClickTarget> {
-        let mut targets = Vec::new();
+impl PlayerBar {
+    pub fn new(
+        audio: Arc<AudioEngine>,
+        on_toggle_play: impl Fn() + 'static,
+        on_prev: impl Fn() + 'static,
+        on_next: impl Fn() + 'static,
+        on_toggle_repeat: impl Fn() + 'static,
+        on_toggle_shuffle: impl Fn() + 'static,
+        on_open_visualizer: impl Fn() + 'static,
+        on_toggle_favorite: impl Fn(String) + 'static + Clone,
+        on_measure_dr: impl Fn(String) + 'static + Clone,
+    ) -> Self {
+        // Outer floating deck container
+        let outer_container = Box::new(Orientation::Horizontal, 0);
+        outer_container.add_css_class("player-deck-container");
+        outer_container.set_hexpand(true);
 
-        if area.width < 10 || area.height < 2 {
-            return targets;
-        }
+        // Inner floating deck card
+        let deck = Box::new(Orientation::Horizontal, 16);
+        deck.add_css_class("player-bar");
+        deck.set_hexpand(true);
 
-        let (border_style, title_style, title_text) = if self.is_focused {
-            (
-                self.theme.block_focus_style(),
-                self.theme.focused_title_style(),
-                " ● Now Playing ",
-            )
-        } else {
-            (
-                self.theme.block_style(),
-                self.theme.unfocused_title_style(),
-                " Now Playing ",
-            )
-        };
+        // 1. Left metadata block
+        let left_box = Box::new(Orientation::Horizontal, 12);
+        left_box.set_hexpand(false);
+        left_box.set_halign(gtk::Align::Start);
+        left_box.set_valign(gtk::Align::Center);
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(border_style)
-            .style(Style::default().bg(self.theme.background))
-            .title(title_text)
-            .title_style(title_style);
+        let cover_image = Picture::new();
+        cover_image.set_size_request(58, 58);
+        cover_image.set_can_shrink(true);
+        cover_image.add_css_class("player-thumb");
+        left_box.append(&cover_image);
 
-        let inner = block.inner(area);
-        block.render(area, buf);
+        // Clicking artwork or track info opens the Visualizer
+        let on_viz = on_open_visualizer;
+        let cover_click = gtk::GestureClick::new();
+        cover_click.connect_released(move |_, _, _, _| {
+            on_viz();
+        });
+        left_box.add_controller(cover_click);
+        left_box.set_cursor_from_name(Some("pointer"));
 
-        if inner.height == 0 {
-            return targets;
-        }
+        let meta_vbox = Box::new(Orientation::Vertical, 2);
+        meta_vbox.set_valign(gtk::Align::Center);
 
-        // Fill background of inner area
-        for y in inner.top()..inner.bottom() {
-            for x in inner.left()..inner.right() {
-                buf[(x, y)].set_bg(self.theme.background);
-            }
-        }
+        // Smooth back-and-forth marquee scroller for track title
+        let title_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(false)
+            .width_request(210)
+            .build();
 
-        let top_pad = if inner.height >= 4 { 1 } else { 0 };
-        let content_top = inner.top() + top_pad;
-        let avail_h = inner.height.saturating_sub(top_pad);
+        let title_label = Label::new(Some("No Track Playing"));
+        title_label.add_css_class("player-title");
+        title_label.set_halign(gtk::Align::Start);
+        title_label.set_single_line_mode(true);
+        title_scroll.set_child(Some(&title_label));
+        meta_vbox.append(&title_scroll);
 
-        // Render small album artwork thumbnail on the left if space permits
-        let content_rect = if inner.width >= 40 && avail_h >= 2 {
-            let thumb_h = avail_h.min(5);
-            let thumb_w = self.artwork_cache.thumb_width_for_height(thumb_h);
-            let left_pad = 1;
-            let thumb_rect = Rect::new(inner.left() + left_pad, content_top, thumb_w, thumb_h);
+        let title_adj = title_scroll.hadjustment();
+        let marquee_state = Rc::new(RefCell::new(MarqueeState::StartWait(40)));
 
-            let art_widget = ArtworkWidget::new(self.current_track, self.artwork_cache, Some(self.theme))
-                .with_size(ArtSize::Thumb);
-            art_widget.render(thumb_rect, buf);
-
-            // Register click target on the album artwork to switch to Now Playing view
-            targets.push(PlayerClickTarget {
-                rect: thumb_rect,
-                action: PlayerAction::OpenNowPlaying,
-            });
-
-            let content_x = inner.left() + left_pad + thumb_w + 1;
-            let content_w = inner.width.saturating_sub(left_pad + thumb_w + 1);
-            Rect::new(content_x, content_top, content_w, avail_h)
-        } else {
-            Rect::new(inner.left(), content_top, inner.width, avail_h)
-        };
-
-        // Layout rows depending on avail_h:
-        // avail_h >= 5:
-        //   Row 0: Track info & audio format/quality badge
-        //   Rows 1..=3: 3-row tall rounded-corner transport buttons & volume
-        //   Row 4: Elapsed time, progress seekbar, total time
-        if avail_h >= 5 {
-            let y_info = content_top;
-            let y_ctrl = content_top + 1;
-            let y_wave = content_top + 4;
-
-            self.render_row_info(content_rect, y_info, buf);
-            self.render_row_controls(content_rect, y_ctrl, 3, buf, &mut targets);
-            self.render_row_waveform(content_rect, y_wave, buf, &mut targets);
-        } else if avail_h >= 3 {
-            let y_info = content_top;
-            let y_ctrl = content_top + 1;
-            let y_wave = content_top + 2;
-
-            self.render_row_info(content_rect, y_info, buf);
-            self.render_row_controls(content_rect, y_ctrl, 1, buf, &mut targets);
-            self.render_row_waveform(content_rect, y_wave, buf, &mut targets);
-        } else if avail_h == 2 {
-            let y_ctrl = content_top;
-            let y_wave = content_top + 1;
-
-            self.render_row_controls(content_rect, y_ctrl, 1, buf, &mut targets);
-            self.render_row_waveform(content_rect, y_wave, buf, &mut targets);
-        } else if avail_h >= 1 {
-            let y_ctrl = content_top;
-            self.render_row_controls(content_rect, y_ctrl, 1, buf, &mut targets);
-        }
-
-        targets
-    }
-
-    /// Row 0: Track Title, Artist, Album, and Hi-Res / Quality badge
-    fn render_row_info(&self, inner: Rect, y: u16, buf: &mut Buffer) {
-        let x_start = inner.left() + 1;
-        let right_edge = inner.right().saturating_sub(1);
-
-        if right_edge <= x_start {
-            return;
-        }
-
-        let total_avail = (right_edge - x_start) as usize;
-
-        if let Some(track) = self.current_track {
-            let quality = track.quality_info();
-            let badge = format!("[{}]", quality);
-            let badge_width = badge.chars().count() as u16;
-
-            let badge_x = right_edge.saturating_sub(badge_width);
-            if badge_x > x_start + 10 {
-                buf.set_string(
-                    badge_x,
-                    y,
-                    &badge,
-                    Style::default()
-                        .fg(self.theme.cyan)
-                        .add_modifier(Modifier::BOLD),
-                );
-            }
-
-            let max_title_w = if badge_x > x_start + 10 {
-                (badge_x.saturating_sub(x_start + 2)) as usize
-            } else {
-                total_avail
+        let hadj_timer = title_adj.clone();
+        let marquee_timer = Rc::clone(&marquee_state);
+        let scroll_weak = title_scroll.downgrade();
+        glib::timeout_add_local(Duration::from_millis(40), move || {
+            let Some(ts) = scroll_weak.upgrade() else {
+                return glib::ControlFlow::Break;
             };
+            if !ts.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
+            let upper = hadj_timer.upper();
+            let page = hadj_timer.page_size();
+            let max_scroll = (upper - page).max(0.0);
+            if max_scroll <= 1.0 {
+                if hadj_timer.value() != 0.0 {
+                    hadj_timer.set_value(0.0);
+                    *marquee_timer.borrow_mut() = MarqueeState::StartWait(40);
+                }
+                return glib::ControlFlow::Continue;
+            }
 
-            let title = track.display_title();
-            let artist = track.display_artist();
-            let album = track.display_album();
-
-            let full_info = format!("♫  {} — {}  •  {}", title, artist, album);
-            let trunc_info: String = full_info.chars().take(max_title_w).collect();
-
-            buf.set_string(
-                x_start,
-                y,
-                &trunc_info,
-                Style::default()
-                    .fg(self.theme.bright_foreground)
-                    .add_modifier(Modifier::BOLD),
-            );
-        } else {
-            buf.set_string(
-                x_start,
-                y,
-                "♫  No track selected",
-                Style::default().fg(self.theme.muted),
-            );
-        }
-    }
-
-    fn render_button_cap(
-        &self,
-        buf: &mut Buffer,
-        x: u16,
-        y: u16,
-        btn_h: u16,
-        label: &str,
-        fg_style: Style,
-        border_style: Style,
-    ) -> Rect {
-        let label_chars = label.chars().count() as u16;
-        let width = label_chars + 4; // "│ " + label + " │"
-        let bg_color = self.theme.background;
-
-        if btn_h >= 3 {
-            let rect = Rect::new(x, y, width, 3);
-            for row in y..y + 3 {
-                for col in x..x + width {
-                    buf[(col, row)].set_bg(bg_color);
+            let mut state = marquee_timer.borrow_mut();
+            match *state {
+                MarqueeState::StartWait(n) => {
+                    if hadj_timer.value() != 0.0 {
+                        hadj_timer.set_value(0.0);
+                    }
+                    if n > 0 {
+                        *state = MarqueeState::StartWait(n - 1);
+                    } else {
+                        *state = MarqueeState::ScrollForward;
+                    }
+                }
+                MarqueeState::ScrollForward => {
+                    let next = hadj_timer.value() + 0.6;
+                    if next >= max_scroll {
+                        hadj_timer.set_value(max_scroll);
+                        *state = MarqueeState::EndWait(40);
+                    } else {
+                        hadj_timer.set_value(next);
+                    }
+                }
+                MarqueeState::EndWait(n) => {
+                    if n > 0 {
+                        *state = MarqueeState::EndWait(n - 1);
+                    } else {
+                        *state = MarqueeState::ScrollBackward;
+                    }
+                }
+                MarqueeState::ScrollBackward => {
+                    let next = hadj_timer.value() - 0.6;
+                    if next <= 0.0 {
+                        hadj_timer.set_value(0.0);
+                        *state = MarqueeState::StartWait(40);
+                    } else {
+                        hadj_timer.set_value(next);
+                    }
                 }
             }
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(border_style.bg(bg_color))
-                .style(Style::default().bg(bg_color));
-            block.render(rect, buf);
-            buf.set_string(x + 2, y + 1, label, fg_style.bg(bg_color));
-            rect
+            glib::ControlFlow::Continue
+        });
+
+        let current_track_id = Rc::new(RefCell::new(None::<String>));
+
+        let sub_hbox = Box::new(Orientation::Horizontal, 8);
+        let artist_label = Label::new(Some(""));
+        artist_label.add_css_class("player-artist");
+        artist_label.set_halign(gtk::Align::Start);
+        artist_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        artist_label.set_max_width_chars(22);
+        sub_hbox.append(&artist_label);
+
+        let dr_badge = Button::with_label("DR");
+        dr_badge.add_css_class("flat");
+        dr_badge.add_css_class("dr-badge");
+        dr_badge.set_visible(false);
+        dr_badge.set_valign(gtk::Align::Center);
+        dr_badge.set_cursor_from_name(Some("pointer"));
+        let cur_id_dr = Rc::clone(&current_track_id);
+        let on_dr_click = on_measure_dr.clone();
+        dr_badge.connect_clicked(move |_| {
+            if let Some(ref id) = *cur_id_dr.borrow() {
+                on_dr_click(id.clone());
+            }
+        });
+        sub_hbox.append(&dr_badge);
+
+        let format_badge = Label::new(None);
+        format_badge.add_css_class("format-badge");
+        format_badge.set_visible(false);
+        sub_hbox.append(&format_badge);
+
+        meta_vbox.append(&sub_hbox);
+        left_box.append(&meta_vbox);
+
+        let fav_btn = Button::from_icon_name("non-starred-symbolic");
+        fav_btn.add_css_class("flat");
+        fav_btn.add_css_class("star-btn");
+        fav_btn.set_tooltip_text(Some("Favorite"));
+        fav_btn.set_valign(gtk::Align::Center);
+        fav_btn.set_cursor_from_name(Some("pointer"));
+        fav_btn.set_visible(false);
+
+        let cur_id_clone = Rc::clone(&current_track_id);
+        let on_fav = on_toggle_favorite.clone();
+        fav_btn.connect_clicked(move |_| {
+            if let Some(ref id) = *cur_id_clone.borrow() {
+                on_fav(id.clone());
+            }
+        });
+        left_box.append(&fav_btn);
+
+        deck.append(&left_box);
+
+        // 2. Center controls & waveform scrubber block
+        let center_vbox = Box::new(Orientation::Vertical, 4);
+        center_vbox.set_hexpand(true);
+        center_vbox.set_halign(gtk::Align::Fill);
+        center_vbox.set_valign(gtk::Align::Center);
+
+        // Transport buttons
+        let controls_hbox = Box::new(Orientation::Horizontal, 8);
+        controls_hbox.set_halign(gtk::Align::Center);
+
+        let shuffle_btn = Button::from_icon_name("media-playlist-shuffle-symbolic");
+        shuffle_btn.add_css_class("transport-btn");
+        shuffle_btn.set_tooltip_text(Some("Toggle Queue Shuffle (Z)"));
+        shuffle_btn.connect_clicked(move |_| on_toggle_shuffle());
+        controls_hbox.append(&shuffle_btn);
+
+        let prev_btn = Button::from_icon_name("media-skip-backward-symbolic");
+        prev_btn.add_css_class("transport-btn");
+        prev_btn.set_tooltip_text(Some("Previous Track"));
+        prev_btn.connect_clicked(move |_| on_prev());
+        controls_hbox.append(&prev_btn);
+
+        let play_pause_btn = Button::from_icon_name("media-playback-start-symbolic");
+        play_pause_btn.add_css_class("transport-btn");
+        play_pause_btn.add_css_class("play-pause");
+        play_pause_btn.set_tooltip_text(Some("Play / Pause (Space)"));
+        play_pause_btn.connect_clicked(move |_| on_toggle_play());
+        controls_hbox.append(&play_pause_btn);
+
+        let next_btn = Button::from_icon_name("media-skip-forward-symbolic");
+        next_btn.add_css_class("transport-btn");
+        next_btn.set_tooltip_text(Some("Next Track"));
+        next_btn.connect_clicked(move |_| on_next());
+        controls_hbox.append(&next_btn);
+
+        let repeat_btn = Button::from_icon_name("media-playlist-repeat-symbolic");
+        repeat_btn.add_css_class("transport-btn");
+        repeat_btn.set_tooltip_text(Some("Cycle Repeat Mode (R)"));
+        repeat_btn.connect_clicked(move |_| on_toggle_repeat());
+        controls_hbox.append(&repeat_btn);
+
+        center_vbox.append(&controls_hbox);
+
+        // Scrubber Row: 00:00 [ Waveform ] -00:00
+        let scrubber_hbox = Box::new(Orientation::Horizontal, 10);
+        scrubber_hbox.set_hexpand(true);
+        scrubber_hbox.set_valign(gtk::Align::Center);
+
+        let elapsed_label = Label::new(Some("00:00"));
+        elapsed_label.add_css_class("time-readout");
+        scrubber_hbox.append(&elapsed_label);
+
+        let waveform_widget = WaveformWidget::new(Arc::clone(&audio));
+        waveform_widget.widget().set_hexpand(true);
+        scrubber_hbox.append(waveform_widget.widget());
+
+        let remaining_label = Label::new(Some("-00:00"));
+        remaining_label.add_css_class("time-readout");
+        scrubber_hbox.append(&remaining_label);
+
+        center_vbox.append(&scrubber_hbox);
+        deck.append(&center_vbox);
+
+        // 3. Right deck: Volume slider & Visualizer switch
+        let right_box = Box::new(Orientation::Horizontal, 8);
+        right_box.set_hexpand(false);
+        right_box.set_halign(gtk::Align::End);
+        right_box.set_valign(gtk::Align::Center);
+
+        let volume_btn = Button::from_icon_name("audio-volume-high-symbolic");
+        volume_btn.add_css_class("flat");
+        volume_btn.set_tooltip_text(Some("Mute / Unmute (M)"));
+
+        let audio_mute = Arc::clone(&audio);
+        let is_muted = Rc::new(RefCell::new(false));
+        let prev_vol = Rc::new(RefCell::new(0.8f32));
+
+        let volume_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.5, 0.05);
+        volume_scale.set_value(audio.volume() as f64);
+        volume_scale.set_size_request(85, -1);
+        volume_scale.set_tooltip_text(Some("Volume (Boost up to 150%)"));
+
+        let audio_vol = Arc::clone(&audio);
+        volume_scale.connect_value_changed(move |scale| {
+            let v = scale.value() as f32;
+            audio_vol.set_volume(v);
+        });
+
+        let vol_btn_clone = volume_btn.clone();
+        let scale_clone = volume_scale.clone();
+        let is_muted_clone = Rc::clone(&is_muted);
+        let prev_vol_clone = Rc::clone(&prev_vol);
+        volume_btn.connect_clicked(move |_| {
+            let mut muted = is_muted_clone.borrow_mut();
+            if *muted {
+                *muted = false;
+                let restored = *prev_vol_clone.borrow();
+                audio_mute.set_volume(restored);
+                scale_clone.set_value(restored as f64);
+                vol_btn_clone.set_icon_name("audio-volume-high-symbolic");
+            } else {
+                *muted = true;
+                *prev_vol_clone.borrow_mut() = audio_mute.volume();
+                audio_mute.set_volume(0.0);
+                scale_clone.set_value(0.0);
+                vol_btn_clone.set_icon_name("audio-volume-muted-symbolic");
+            }
+        });
+
+        right_box.append(&volume_btn);
+        right_box.append(&volume_scale);
+
+        deck.append(&right_box);
+        outer_container.append(&deck);
+
+        // 200ms ticker for scrubber times and play/pause icon (mutates widgets only when values change)
+        let audio_poll = Arc::clone(&audio);
+        let el_weak = elapsed_label.downgrade();
+        let rem_weak = remaining_label.downgrade();
+        let play_weak = play_pause_btn.downgrade();
+        let last_elapsed = std::cell::Cell::new(u64::MAX);
+        let last_total = std::cell::Cell::new(u64::MAX);
+        let last_playing = std::cell::Cell::new(None::<bool>);
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            if let (Some(el_lbl), Some(rem_lbl), Some(p_btn)) =
+                (el_weak.upgrade(), rem_weak.upgrade(), play_weak.upgrade())
+            {
+                let elapsed = audio_poll.elapsed().as_secs();
+                let total = audio_poll.total_duration_secs();
+
+                if elapsed != last_elapsed.get() || total != last_total.get() {
+                    last_elapsed.set(elapsed);
+                    last_total.set(total);
+
+                    let el_min = elapsed / 60;
+                    let el_sec = elapsed % 60;
+                    el_lbl.set_text(&format!("{:02}:{:02}", el_min, el_sec));
+
+                    if total >= elapsed {
+                        let rem = total - elapsed;
+                        let rem_min = rem / 60;
+                        let rem_sec = rem % 60;
+                        rem_lbl.set_text(&format!("-{:02}:{:02}", rem_min, rem_sec));
+                    } else {
+                        let tot_min = total / 60;
+                        let tot_sec = total % 60;
+                        rem_lbl.set_text(&format!("{:02}:{:02}", tot_min, tot_sec));
+                    }
+                }
+
+                let is_playing = audio_poll.state() == PlaybackState::Playing;
+                if last_playing.get() != Some(is_playing) {
+                    last_playing.set(Some(is_playing));
+                    if is_playing {
+                        p_btn.set_icon_name("media-playback-pause-symbolic");
+                    } else {
+                        p_btn.set_icon_name("media-playback-start-symbolic");
+                    }
+                }
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+
+        Self {
+            container: outer_container,
+            cover_image,
+            title_label,
+            artist_label,
+            format_badge,
+            dr_badge,
+            fav_btn,
+            play_pause_btn,
+            elapsed_label,
+            remaining_label,
+            repeat_btn,
+            shuffle_btn,
+            volume_btn,
+            volume_scale,
+            title_adjustment: title_adj,
+            marquee_state,
+            current_track_id,
+        }
+    }
+
+    pub fn widget(&self) -> &Box {
+        &self.container
+    }
+
+    pub fn set_favorite(&self, is_favorite: bool) {
+        if is_favorite {
+            self.fav_btn.set_icon_name("starred-symbolic");
+            self.fav_btn.add_css_class("active");
+            self.fav_btn.add_css_class("star-active");
+            self.fav_btn.set_tooltip_text(Some("Remove Favorite"));
         } else {
-            let rect = Rect::new(x, y, width, 1);
-            buf.set_string(x, y, "[ ", border_style);
-            buf.set_string(x + 2, y, label, fg_style);
-            buf.set_string(x + 2 + label_chars, y, " ]", border_style);
-            rect
+            self.fav_btn.set_icon_name("non-starred-symbolic");
+            self.fav_btn.remove_css_class("active");
+            self.fav_btn.remove_css_class("star-active");
+            self.fav_btn.set_tooltip_text(Some("Favorite"));
         }
     }
 
-    /// Transport & mode controls (3-row tall rounded button caps when btn_h == 3)
-    fn render_row_controls(
-        &self,
-        inner: Rect,
-        y: u16,
-        btn_h: u16,
-        buf: &mut Buffer,
-        targets: &mut Vec<PlayerClickTarget>,
-    ) {
-        let mut x = inner.left() + 1;
+    pub fn update_track(&self, track: Option<&Track>, is_favorite: bool) {
+        self.title_adjustment.set_value(0.0);
+        *self.marquee_state.borrow_mut() = MarqueeState::StartWait(40);
+        *self.current_track_id.borrow_mut() = track.map(|t| t.id.clone());
 
-        let subtle_border = self.theme.block_style();
-        let active_border = self.theme.block_focus_style();
-        let active_ctrl_style = Style::default()
-            .fg(self.theme.accent)
-            .add_modifier(Modifier::BOLD);
-        let normal_ctrl_style = Style::default()
-            .fg(self.theme.bright_foreground)
-            .add_modifier(Modifier::BOLD);
-        let muted_ctrl_style = Style::default().fg(self.theme.muted);
+        if let Some(t) = track {
+            self.title_label.set_text(t.display_title());
+            self.artist_label.set_text(t.display_artist());
+            self.format_badge.set_visible(true);
+            self.fav_btn.set_visible(true);
+            self.set_favorite(is_favorite);
 
-        // 1. Previous: ╭────╮ / │ |◀ │ / ╰────╯
-        let prev_rect = self.render_button_cap(
-            buf,
-            x,
-            y,
-            btn_h,
-            "|◀",
-            normal_ctrl_style,
-            subtle_border,
-        );
-        targets.push(PlayerClickTarget {
-            rect: prev_rect,
-            action: PlayerAction::Previous,
-        });
-        x += prev_rect.width + 1;
-
-        // 2. Play / Pause: ╭─────╮ / │  ▶  │ / ╰─────╯
-        let is_playing = self.playback_state == PlaybackState::Playing;
-        let play_sym = if is_playing { " ‖ " } else { " ▶ " };
-        let play_rect = self.render_button_cap(
-            buf,
-            x,
-            y,
-            btn_h,
-            play_sym,
-            active_ctrl_style,
-            if is_playing { active_border } else { subtle_border },
-        );
-        targets.push(PlayerClickTarget {
-            rect: play_rect,
-            action: PlayerAction::TogglePlayPause,
-        });
-        x += play_rect.width + 1;
-
-        // 3. Next: ╭────╮ / │ ▶| │ / ╰────╯
-        let next_rect = self.render_button_cap(
-            buf,
-            x,
-            y,
-            btn_h,
-            "▶|",
-            normal_ctrl_style,
-            subtle_border,
-        );
-        targets.push(PlayerClickTarget {
-            rect: next_rect,
-            action: PlayerAction::Next,
-        });
-        x += next_rect.width + 2;
-
-        // 5. Shuffle: ╭─────╮ / │  ⇄  │ / ╰─────╯
-        let shuf_rect = self.render_button_cap(
-            buf,
-            x,
-            y,
-            btn_h,
-            " ⇄ ",
-            if self.shuffle { active_ctrl_style } else { muted_ctrl_style },
-            if self.shuffle { active_border } else { subtle_border },
-        );
-        targets.push(PlayerClickTarget {
-            rect: shuf_rect,
-            action: PlayerAction::ToggleShuffle,
-        });
-        x += shuf_rect.width + 1;
-
-        // 6. Repeat: ╭─────╮ / │  ↻  │ / ╰─────╯
-        let rep_inner = match self.repeat_mode {
-            RepeatMode::Off => " ↻ ",
-            RepeatMode::All => " ↻ All ",
-            RepeatMode::Track => " ↻ 1 ",
-        };
-        let rep_active = self.repeat_mode != RepeatMode::Off;
-        let rep_rect = self.render_button_cap(
-            buf,
-            x,
-            y,
-            btn_h,
-            rep_inner,
-            if rep_active { active_ctrl_style } else { muted_ctrl_style },
-            if rep_active { active_border } else { subtle_border },
-        );
-        targets.push(PlayerClickTarget {
-            rect: rep_rect,
-            action: PlayerAction::ToggleRepeat,
-        });
-
-        // Right side: Volume controls
-        let right_margin = inner.right().saturating_sub(1);
-        let vol_slider_len = 10u16;
-        let pct_width = 5u16;
-        let btn_width = 5u16; // ╭───╮ / │ ♪ │ / ╰───╯
-        let total_vol_width = btn_width + 1 + vol_slider_len + 1 + pct_width;
-
-        if right_margin > x + rep_rect.width + total_vol_width + 2 {
-            let vol_start_x = right_margin.saturating_sub(total_vol_width);
-            let is_muted = self.is_muted || self.volume <= 0.01;
-            let (v_icon, v_style, v_border) = if is_muted {
-                (
-                    "✕",
-                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-                    active_border,
-                )
+            if let Some(tier) = t.dsd_tier_label() {
+                self.format_badge.set_text(tier);
+                self.format_badge.remove_css_class("lossy");
+                self.format_badge.add_css_class("dsd");
             } else {
-                ("♪", normal_ctrl_style, subtle_border)
-            };
-
-            let vol_btn_rect = self.render_button_cap(
-                buf,
-                vol_start_x,
-                y,
-                btn_h,
-                v_icon,
-                v_style,
-                v_border,
-            );
-            targets.push(PlayerClickTarget {
-                rect: vol_btn_rect,
-                action: PlayerAction::ToggleMute,
-            });
-
-            // Slider (vertically centered with the button cap)
-            let slider_y = y + btn_h / 2;
-            let slider_x = vol_start_x + btn_width + 1;
-            let effective_vol = if self.is_muted { 0.0 } else { self.volume };
-            let vol_head = ((effective_vol.min(1.0) * vol_slider_len as f32).round() as u16).min(vol_slider_len);
-
-            for i in 0..vol_slider_len {
-                let sym = if i == vol_head {
-                    "●"
-                } else if i < vol_head {
-                    "━"
+                self.format_badge.set_text(&t.format.to_uppercase());
+                self.format_badge.remove_css_class("dsd");
+                if t.is_lossless() {
+                    self.format_badge.remove_css_class("lossy");
                 } else {
-                    "─"
-                };
-                let style = if i <= vol_head {
-                    Style::default().fg(self.theme.accent)
-                } else {
-                    Style::default().fg(self.theme.muted)
-                };
-                buf.set_string(slider_x + i, slider_y, sym, style);
+                    self.format_badge.add_css_class("lossy");
+                }
             }
 
-            targets.push(PlayerClickTarget {
-                rect: Rect::new(slider_x, y, vol_slider_len, btn_h),
-                action: PlayerAction::SetVolume(self.volume),
-            });
+            ArtworkManager::load_into_picture_async(&self.cover_image, t, 58, 58, true);
 
-            // Percentage label
-            let pct_text = format!("{:>3}%", (effective_vol * 100.0).round() as u32);
-            buf.set_string(
-                slider_x + vol_slider_len + 1,
-                slider_y,
-                &pct_text,
-                Style::default().fg(self.theme.light_foreground),
-            );
+            if let Some(dr) = t.dynamic_range {
+                self.update_dr(Some(&crate::audio::dynamic_range::DynamicRangeResult::simple(dr)), false);
+            } else {
+                self.update_dr(None, false);
+            }
+        } else {
+            self.title_label.set_text("No Track Playing");
+            self.artist_label.set_text("");
+            self.format_badge.set_visible(false);
+            self.dr_badge.set_visible(false);
+            self.fav_btn.set_visible(false);
+            self.cover_image.set_paintable(None::<&gdk4::Texture>);
         }
     }
 
-    /// Row 2: Elapsed time, Track progress line with playhead, and Total duration
-    fn render_row_waveform(
-        &self,
-        inner: Rect,
-        y: u16,
-        buf: &mut Buffer,
-        targets: &mut Vec<PlayerClickTarget>,
-    ) {
-        let elapsed_secs = self.elapsed.as_secs();
-        let total_secs = self.total_duration.as_secs();
-        let elapsed_str = format!("{:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
-        let total_str = format!("{:02}:{:02}", total_secs / 60, total_secs % 60);
+    pub fn update_dr(&self, result: Option<&crate::audio::dynamic_range::DynamicRangeResult>, is_calculating: bool) {
+        self.dr_badge.remove_css_class("dr-audiophile");
+        self.dr_badge.remove_css_class("dr-great");
+        self.dr_badge.remove_css_class("dr-moderate");
+        self.dr_badge.remove_css_class("dr-compressed");
+        self.dr_badge.remove_css_class("dr-severe");
+        self.dr_badge.remove_css_class("dr-calculating");
 
-        let left_x = inner.left() + 1;
-        buf.set_string(
-            left_x,
-            y,
-            &elapsed_str,
-            Style::default().fg(self.theme.light_foreground),
-        );
+        if is_calculating {
+            self.dr_badge.set_label("DR…");
+            self.dr_badge.add_css_class("dr-calculating");
+            self.dr_badge.set_tooltip_text(Some("Dynamic Range: Measuring…\nAnalyzing audio stream (Peak vs RMS energy)."));
+            self.dr_badge.set_visible(true);
+        } else if let Some(res) = result {
+            self.dr_badge.set_label(&res.display_label());
+            self.dr_badge.add_css_class(res.rating_category().css_class());
+            self.dr_badge.set_tooltip_text(Some(&res.tooltip_text()));
+            self.dr_badge.set_visible(true);
+        } else {
+            self.dr_badge.set_label("DR");
+            self.dr_badge.set_tooltip_text(Some("Dynamic Range: Not Measured Yet\nStandard: Pleasurize TT DR Meter\n\nClick to measure Dynamic Range on demand."));
+            self.dr_badge.set_visible(self.current_track_id.borrow().is_some());
+        }
+    }
 
-        let time_w = elapsed_str.len() as u16 + 2;
-        let right_time_x = inner.right().saturating_sub(total_str.len() as u16 + 1);
-        buf.set_string(
-            right_time_x,
-            y,
-            &total_str,
-            Style::default().fg(self.theme.light_foreground),
-        );
-
-        let bar_x = left_x + time_w;
-        let bar_end = right_time_x.saturating_sub(1);
-
-        if bar_end > bar_x + 5 {
-            let bar_w = bar_end - bar_x;
-            let bar_rect = Rect::new(bar_x, y, bar_w, 1);
-
-            let total_f = self.total_duration.as_secs_f32();
-            let elapsed_f = self.elapsed.as_secs_f32();
-            let progress = if total_f > 0.0 {
-                (elapsed_f / total_f).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            let head_idx = if total_f > 0.0 {
-                let pos = (progress * (bar_w.saturating_sub(1)) as f32).round() as u16;
-                pos.min(bar_w.saturating_sub(1))
-            } else {
-                0
-            };
-
-            for i in 0..bar_w {
-                let (sym, style) = if total_f <= 0.0 {
-                    ("─", Style::default().fg(self.theme.muted))
-                } else if i == head_idx {
-                    ("●", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD))
-                } else if i < head_idx {
-                    ("━", Style::default().fg(self.theme.accent))
-                } else {
-                    ("─", Style::default().fg(self.theme.muted))
-                };
-                buf.set_string(bar_x + i, y, sym, style);
+    pub fn update_repeat(&self, mode: RepeatMode) {
+        match mode {
+            RepeatMode::Off => {
+                self.repeat_btn.set_icon_name("media-playlist-repeat-symbolic");
+                self.repeat_btn.remove_css_class("active");
             }
+            RepeatMode::All => {
+                self.repeat_btn.set_icon_name("media-playlist-repeat-symbolic");
+                self.repeat_btn.add_css_class("active");
+            }
+            RepeatMode::Track => {
+                self.repeat_btn.set_icon_name("media-playlist-repeat-song-symbolic");
+                self.repeat_btn.add_css_class("active");
+            }
+        }
+    }
 
-            targets.push(PlayerClickTarget {
-                rect: bar_rect,
-                action: PlayerAction::Seek(0.0),
-            });
+    pub fn update_shuffle(&self, active: bool) {
+        if active {
+            self.shuffle_btn.add_css_class("active");
+        } else {
+            self.shuffle_btn.remove_css_class("active");
         }
     }
 }

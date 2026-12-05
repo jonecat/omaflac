@@ -9,12 +9,16 @@ use std::sync::Arc;
 #[test]
 fn test_library_scan_and_hierarchy() {
     let music_dir = PathBuf::from("/home/jon/Music");
-    if !music_dir.exists() {
+    let target_dir = if music_dir.join("Pink Floyd").exists() {
+        music_dir.join("Pink Floyd")
+    } else if music_dir.exists() {
+        music_dir
+    } else {
         return;
-    }
+    };
 
-    let tracks = Scanner::scan_directories(&[music_dir.clone()]);
-    assert!(!tracks.is_empty(), "Should discover audio tracks in ~/Music");
+    let tracks = Scanner::scan_directories(&[target_dir]);
+    assert!(!tracks.is_empty(), "Should discover audio tracks");
 
     let mut library = Library::default();
     library.tracks = tracks;

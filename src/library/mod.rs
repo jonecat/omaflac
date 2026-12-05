@@ -1,12 +1,18 @@
+pub mod health;
 pub mod playlist;
 pub mod scanner;
+pub mod tagger;
 pub mod track;
 
 use scanner::Scanner;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use track::Track;
+
+static LIB_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Library {
@@ -43,10 +49,41 @@ impl Library {
             .then_with(|| a.cmp(b))
     }
 
+    pub fn sync_dr_scores(&mut self) -> bool {
+        let dr_mgr = crate::audio::dynamic_range::DynamicRangeManager::shared();
+        let scores = dr_mgr.all_scores();
+        if scores.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for t in &mut self.tracks {
+            if t.dynamic_range.filter(|&d| d > 0).is_none() {
+                if let Some(&s) = scores.get(&t.id) {
+                    if s > 0 {
+                        t.dynamic_range = Some(s);
+                        changed = true;
+                    }
+                } else {
+                    let hash =
+                        crate::audio::dynamic_range::DynamicRangeManager::path_hash(&t.path);
+                    if let Some(&s) = scores.get(&hash) {
+                        if s > 0 {
+                            t.dynamic_range = Some(s);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn load() -> Self {
         let path = Self::library_path();
         if let Ok(file) = std::fs::File::open(&path) {
-            if let Ok(mut lib) = serde_json::from_reader::<_, Self>(file) {
+            let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            if let Ok(mut lib) = serde_json::from_reader::<_, Self>(reader) {
+                lib.sync_dr_scores();
                 lib.sort_tracks();
                 return lib;
             }
@@ -55,10 +92,25 @@ impl Library {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        let _guard = LIB_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = Self::library_path();
-        let file = std::fs::File::create(path)?;
-        serde_json::to_writer_pretty(file, self)?;
+        let tmp_path = path.with_extension("json.tmp");
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer_pretty(&mut writer, self)?;
+        writer.flush()?;
+        std::fs::rename(&tmp_path, &path)?;
         Ok(())
+    }
+
+    pub fn save_async(&self) {
+        let clone = self.clone();
+        std::thread::Builder::new()
+            .name("omaflac-lib-save".into())
+            .spawn(move || {
+                let _ = clone.save();
+            })
+            .ok();
     }
 
     pub fn sort_tracks(&mut self) {
@@ -78,15 +130,26 @@ impl Library {
         if batch.is_empty() {
             return (0, 0);
         }
+        let mut path_to_idx: HashMap<PathBuf, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.path.clone(), i))
+            .collect();
         let mut added = 0usize;
         let mut updated = 0usize;
-        for track in batch {
-            if let Some(existing) = self.tracks.iter_mut().find(|t| t.path == track.path) {
-                if *existing != track {
-                    *existing = track;
+        for mut track in batch {
+            if let Some(&idx) = path_to_idx.get(&track.path) {
+                if track.dynamic_range.is_none() {
+                    track.dynamic_range = self.tracks[idx].dynamic_range;
+                }
+                if self.tracks[idx] != track {
+                    self.tracks[idx] = track;
                     updated += 1;
                 }
             } else {
+                let idx = self.tracks.len();
+                path_to_idx.insert(track.path.clone(), idx);
                 self.tracks.push(track);
                 added += 1;
             }
@@ -181,8 +244,7 @@ impl Library {
             .collect()
     }
 
-    /// Determines the album artist for a track using explicit tags and smart heuristics.
-    pub fn track_album_artist(&self, track: &Track) -> String {
+    fn resolve_album_artist_in_bucket(track: &Track, album_bucket: &[&Track]) -> String {
         // 1. Direct explicit album_artist on this track
         if let Some(ref aa) = track.album_artist {
             let trimmed = aa.trim();
@@ -193,13 +255,15 @@ impl Library {
 
         // 2. Check sibling tracks sharing the same parent directory (or matching artist)
         // that have an explicit album_artist for this album
-        for sibling in &self.tracks {
+        for &sibling in album_bucket {
             let same_dir = match (track.path.parent(), sibling.path.parent()) {
                 (Some(p1), Some(p2)) => p1 == p2,
                 _ => false,
             };
-            let same_artist = sibling.display_artist().eq_ignore_ascii_case(track.display_artist());
-            if (same_dir || same_artist) && sibling.display_album().eq_ignore_ascii_case(track.display_album()) {
+            let same_artist = sibling
+                .display_artist()
+                .eq_ignore_ascii_case(track.display_artist());
+            if same_dir || same_artist {
                 if let Some(ref aa) = sibling.album_artist {
                     let trimmed = aa.trim();
                     if !trimmed.is_empty() {
@@ -210,37 +274,27 @@ impl Library {
         }
 
         // 3. Majority artist heuristic on tracks of the same album
-        let album_tracks: Vec<&Track> = {
-            let by_dir: Vec<&Track> = self
-                .tracks
+        if !album_bucket.is_empty() {
+            let by_dir: Vec<&Track> = album_bucket
                 .iter()
-                .filter(|t| {
-                    if !t.display_album().eq_ignore_ascii_case(track.display_album()) {
-                        return false;
-                    }
-                    match (track.path.parent(), t.path.parent()) {
-                        (Some(p1), Some(p2)) => p1 == p2 || p1.parent() == p2.parent(),
-                        _ => false,
-                    }
+                .copied()
+                .filter(|t| match (track.path.parent(), t.path.parent()) {
+                    (Some(p1), Some(p2)) => p1 == p2 || p1.parent() == p2.parent(),
+                    _ => false,
                 })
                 .collect();
-            if !by_dir.is_empty() {
-                by_dir
+            let scope: &[&Track] = if !by_dir.is_empty() {
+                &by_dir
             } else {
-                self.tracks
-                    .iter()
-                    .filter(|t| t.display_album().eq_ignore_ascii_case(track.display_album()))
-                    .collect()
-            }
-        };
+                album_bucket
+            };
 
-        if !album_tracks.is_empty() {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for t in &album_tracks {
+            let mut counts: HashMap<&str, usize> = HashMap::with_capacity(scope.len());
+            for t in scope {
                 *counts.entry(t.display_artist()).or_insert(0) += 1;
             }
             if let Some((&majority_artist, &count)) = counts.iter().max_by_key(|(_, &c)| c) {
-                if count * 2 >= album_tracks.len() {
+                if count * 2 >= scope.len() {
                     return majority_artist.to_string();
                 }
             }
@@ -254,14 +308,44 @@ impl Library {
         track.display_artist().to_string()
     }
 
+    /// Determines the album artist for a track using explicit tags and smart heuristics.
+    pub fn track_album_artist(&self, track: &Track) -> String {
+        if let Some(ref aa) = track.album_artist {
+            let trimmed = aa.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let target_album = track.display_album();
+        let bucket: Vec<&Track> = self
+            .tracks
+            .iter()
+            .filter(|t| t.display_album().eq_ignore_ascii_case(target_album))
+            .collect();
+        Self::resolve_album_artist_in_bucket(track, &bucket)
+    }
+
     pub fn all_albums(&self) -> Vec<AlbumSummary> {
+        let mut album_buckets: HashMap<String, Vec<&Track>> = HashMap::new();
+        for track in &self.tracks {
+            album_buckets
+                .entry(track.display_album().to_lowercase())
+                .or_default()
+                .push(track);
+        }
+
         let mut albums: Vec<AlbumSummary> = Vec::new();
         let mut key_index: HashMap<(String, String), usize> = HashMap::new();
 
         for track in &self.tracks {
-            let album_artist = self.track_album_artist(track);
             let album_name = track.display_album();
-            let key = (album_artist.to_lowercase(), album_name.to_lowercase());
+            let album_key = album_name.to_lowercase();
+            let bucket = album_buckets
+                .get(&album_key)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let album_artist = Self::resolve_album_artist_in_bucket(track, bucket);
+            let key = (album_artist.to_lowercase(), album_key);
 
             if let Some(&idx) = key_index.get(&key) {
                 let existing = &mut albums[idx];
@@ -296,18 +380,137 @@ impl Library {
         albums
     }
 
+    /// Single-pass O(N) album grouping that returns sorted `(AlbumSummary, sorted Vec<Track>)` pairs.
+    pub fn albums_with_tracks(&self) -> Vec<(AlbumSummary, Vec<Track>)> {
+        let mut album_buckets: HashMap<String, Vec<&Track>> = HashMap::new();
+        for track in &self.tracks {
+            album_buckets
+                .entry(track.display_album().to_lowercase())
+                .or_default()
+                .push(track);
+        }
+
+        let mut albums: Vec<(AlbumSummary, Vec<Track>)> = Vec::new();
+        let mut key_index: HashMap<(String, String), usize> = HashMap::new();
+
+        for track in &self.tracks {
+            let album_name = track.display_album();
+            let album_key = album_name.to_lowercase();
+            let bucket = album_buckets
+                .get(&album_key)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let album_artist = Self::resolve_album_artist_in_bucket(track, bucket);
+            let key = (album_artist.to_lowercase(), album_key);
+
+            if let Some(&idx) = key_index.get(&key) {
+                let (existing, tracks_vec) = &mut albums[idx];
+                existing.track_count += 1;
+                existing.total_duration_secs += track.duration_secs;
+                if existing.year.is_none() && track.year.is_some() {
+                    existing.year = track.year;
+                }
+                if track.has_cover_art {
+                    existing.has_cover_art = true;
+                }
+                tracks_vec.push(track.clone());
+            } else {
+                let idx = albums.len();
+                key_index.insert(key, idx);
+                albums.push((
+                    AlbumSummary {
+                        artist: album_artist,
+                        album: album_name.to_string(),
+                        track_count: 1,
+                        total_duration_secs: track.duration_secs,
+                        year: track.year,
+                        has_cover_art: track.has_cover_art,
+                    },
+                    vec![track.clone()],
+                ));
+            }
+        }
+
+        for (_, tracks_vec) in &mut albums {
+            tracks_vec.sort_by(|a, b| {
+                a.disc_number
+                    .unwrap_or(1)
+                    .cmp(&b.disc_number.unwrap_or(1))
+                    .then_with(|| {
+                        a.track_number
+                            .unwrap_or(u32::MAX)
+                            .cmp(&b.track_number.unwrap_or(u32::MAX))
+                    })
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+        }
+
+        albums.sort_by(|(a, _), (b, _)| {
+            Self::compare_artist_names(&a.artist, &b.artist)
+                .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+                .then_with(|| a.album.cmp(&b.album))
+        });
+
+        albums
+    }
+
+    /// Single-pass O(N) artist -> albums -> songs hierarchy for the Miller columns view.
+    pub fn artists_hierarchy(&self) -> Vec<ArtistHierarchyEntry> {
+        struct Builder {
+            name: String,
+            albums: BTreeMap<String, Vec<Track>>,
+            all_tracks: Vec<Track>,
+        }
+
+        let mut map: HashMap<String, Builder> = HashMap::new();
+        for track in &self.tracks {
+            let artist_disp = track.display_artist();
+            let artist_key = artist_disp.to_ascii_lowercase();
+            let entry = map.entry(artist_key).or_insert_with(|| Builder {
+                name: artist_disp.to_string(),
+                albums: BTreeMap::new(),
+                all_tracks: Vec::new(),
+            });
+            entry.all_tracks.push(track.clone());
+            entry
+                .albums
+                .entry(track.display_album().to_string())
+                .or_default()
+                .push(track.clone());
+        }
+
+        let mut list: Vec<ArtistHierarchyEntry> = map
+            .into_values()
+            .map(|b| ArtistHierarchyEntry {
+                name: b.name,
+                albums: b.albums.into_iter().collect(),
+                all_tracks: b.all_tracks,
+            })
+            .collect();
+
+        list.sort_by(|a, b| Self::compare_artist_names(&a.name, &b.name));
+        list
+    }
+
     pub fn tracks_by_album(&self, album_artist: &str, album: &str) -> Vec<&Track> {
-        let mut tracks: Vec<&Track> = self
+        let bucket: Vec<&Track> = self
             .tracks
             .iter()
+            .filter(|t| t.display_album().eq_ignore_ascii_case(album))
+            .collect();
+
+        let mut tracks: Vec<&Track> = bucket
+            .iter()
+            .copied()
             .filter(|t| {
-                if !t.display_album().eq_ignore_ascii_case(album) {
-                    return false;
-                }
-                let resolved_aa = self.track_album_artist(t);
+                let resolved_aa = Self::resolve_album_artist_in_bucket(t, &bucket);
                 resolved_aa.eq_ignore_ascii_case(album_artist)
                     || t.display_artist().eq_ignore_ascii_case(album_artist)
-                    || t.album_artist.as_deref().map(|aa| aa.trim().eq_ignore_ascii_case(album_artist)).unwrap_or(false)
+                    || t.album_artist
+                        .as_deref()
+                        .map(|aa| aa.trim().eq_ignore_ascii_case(album_artist))
+                        .unwrap_or(false)
             })
             .collect();
 
@@ -328,27 +531,28 @@ impl Library {
     }
 
     pub fn search(&self, query: &str) -> Vec<&Track> {
-        if query.trim().is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return self.tracks.iter().collect();
         }
-        self.tracks.iter().filter(|t| t.matches_query(query)).collect()
+        let q_lower = trimmed.to_lowercase();
+        self.tracks
+            .iter()
+            .filter(|t| t.matches_lowercase_query(&q_lower))
+            .collect()
     }
 
     pub fn search_artists(&self, query: &str) -> Vec<ArtistSummary> {
         let q = query.trim().to_lowercase();
-        let mut results = Vec::new();
-        for artist in self.artists() {
-            if q.is_empty() || artist.to_lowercase().contains(&q) {
-                let albums = self.albums_by_artist(&artist);
-                let tracks = self.tracks_by_artist(&artist);
-                results.push(ArtistSummary {
-                    name: artist,
-                    album_count: albums.len(),
-                    track_count: tracks.len(),
-                });
-            }
-        }
-        results
+        self.artists_hierarchy()
+            .into_iter()
+            .filter(|entry| q.is_empty() || entry.name.to_lowercase().contains(&q))
+            .map(|entry| ArtistSummary {
+                name: entry.name,
+                album_count: entry.albums.len(),
+                track_count: entry.all_tracks.len(),
+            })
+            .collect()
     }
 
     pub fn search_albums(&self, query: &str) -> Vec<AlbumSummary> {
@@ -376,6 +580,13 @@ impl Library {
             .filter_map(|id| self.get_track(id))
             .collect()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtistHierarchyEntry {
+    pub name: String,
+    pub albums: Vec<(String, Vec<Track>)>,
+    pub all_tracks: Vec<Track>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

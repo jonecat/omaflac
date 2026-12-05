@@ -1,172 +1,196 @@
-use crate::audio::waveform::WaveformData;
-use crate::ui::theme::OmarchyTheme;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::Widget;
+use crate::audio::AudioEngine;
+use crate::ui::theme::ThemeManager;
+use gtk::prelude::*;
+use gtk::subclass::prelude::*;
+use gtk::GestureClick;
+use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 use std::time::Duration;
 
-pub struct WaveformWidget<'a> {
-    waveform: Option<&'a WaveformData>,
-    elapsed: Duration,
-    total_duration: Duration,
-    theme: &'a OmarchyTheme,
-}
+mod imp {
+    use super::*;
 
-impl<'a> WaveformWidget<'a> {
-    pub fn new(
-        waveform: Option<&'a WaveformData>,
-        elapsed: Duration,
-        total_duration: Duration,
-        theme: &'a OmarchyTheme,
-    ) -> Self {
-        Self {
-            waveform,
-            elapsed,
-            total_duration,
-            theme,
-        }
+    #[derive(Default)]
+    pub struct WaveformCanvas {
+        pub audio: OnceCell<Arc<AudioEngine>>,
     }
 
-    fn sample_peak(peaks: &[f32], t: f32) -> f32 {
-        if peaks.is_empty() {
-            return 0.2;
+    #[glib::object_subclass]
+    impl ObjectSubclass for WaveformCanvas {
+        const NAME: &'static str = "OmaflacWaveformCanvas";
+        type Type = super::WaveformCanvas;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for WaveformCanvas {}
+
+    impl WidgetImpl for WaveformCanvas {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (120, 240, -1, -1),
+                gtk::Orientation::Vertical => (32, 32, -1, -1),
+                _ => (0, 0, -1, -1),
+            }
         }
-        let pos = t.clamp(0.0, 1.0) * (peaks.len() - 1) as f32;
-        let idx0 = pos.floor() as usize;
-        let idx1 = (idx0 + 1).min(peaks.len() - 1);
-        let frac = pos - idx0 as f32;
-        peaks[idx0] * (1.0 - frac) + peaks[idx1] * frac
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let width = obj.width() as f32;
+            let height = obj.height() as f32;
+            if width <= 1.0 || height <= 1.0 {
+                return;
+            }
+            if let Some(audio) = self.audio.get() {
+                super::WaveformWidget::snapshot_waveform(audio, snapshot, width, height);
+            }
+        }
     }
 }
 
-impl<'a> Widget for WaveformWidget<'a> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width < 4 || area.height == 0 {
-            return;
-        }
+glib::wrapper! {
+    pub struct WaveformCanvas(ObjectSubclass<imp::WaveformCanvas>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
 
-        let total_secs = self.total_duration.as_secs_f32().max(0.001);
-        let elapsed_secs = self.elapsed.as_secs_f32();
-        let progress = (elapsed_secs / total_secs).clamp(0.0, 1.0);
+pub struct WaveformWidget {
+    widget: WaveformCanvas,
+}
 
-        let width = area.width as usize;
-        let height = area.height as usize;
-        let head_col = ((progress * area.width as f32).round() as u16).min(area.width.saturating_sub(1));
+impl WaveformWidget {
+    pub fn new(audio: Arc<AudioEngine>) -> Self {
+        let widget: WaveformCanvas = glib::Object::new();
+        widget.set_vexpand(false);
+        widget.set_hexpand(true);
+        widget.set_cursor_from_name(Some("pointer"));
+        let _ = widget.imp().audio.set(Arc::clone(&audio));
 
-        let peaks_ref: Vec<f32>;
-        let peaks: &[f32] = if let Some(wf) = self.waveform {
-            &wf.peaks
+        // Click to seek gesture
+        let audio_seek = Arc::clone(&audio);
+        let click_gesture = GestureClick::new();
+        let area_weak = widget.downgrade();
+        click_gesture.connect_pressed(move |_gesture, _n_press, x, _y| {
+            if let Some(area) = area_weak.upgrade() {
+                let w = area.width() as f64;
+                if w > 0.0 {
+                    let fraction = (x / w).clamp(0.0, 1.0);
+                    let total_secs = audio_seek.total_duration_secs();
+                    if total_secs > 0 {
+                        let target_secs = fraction * total_secs as f64;
+                        audio_seek.seek_to(Duration::from_secs_f64(target_secs));
+                        area.queue_draw();
+                    }
+                }
+            }
+        });
+        widget.add_controller(click_gesture);
+
+        // Frame-synchronized redraw ticker for playback progress (throttled to ~20 FPS + state/waveform transitions)
+        let audio_tick = Arc::clone(&audio);
+        let last_draw_us = Cell::new(0i64);
+        let last_wf_ptr = Cell::new(0usize);
+        widget.add_tick_callback(move |area, clock| {
+            if !area.is_mapped() || area.width() <= 0 || area.height() <= 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let cur_wf_ptr = audio_tick
+                .current_waveform()
+                .map(|w| Arc::as_ptr(&w) as usize)
+                .unwrap_or(0);
+            let wf_changed = cur_wf_ptr != last_wf_ptr.get();
+            if wf_changed {
+                last_wf_ptr.set(cur_wf_ptr);
+                last_draw_us.set(clock.frame_time());
+                area.queue_draw();
+                return glib::ControlFlow::Continue;
+            }
+            if audio_tick.state() == crate::audio::player::PlaybackState::Playing {
+                let now_us = clock.frame_time();
+                if now_us - last_draw_us.get() >= 50_000 {
+                    last_draw_us.set(now_us);
+                    area.queue_draw();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+
+        Self { widget }
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.widget.upcast_ref()
+    }
+
+    /// Emits pure GPU `GskColorNode` quads directly into the GSK scene graph with zero Cairo CPU surfaces.
+    fn snapshot_waveform(
+        audio: &AudioEngine,
+        snapshot: &gtk::Snapshot,
+        width: f32,
+        height: f32,
+    ) {
+        let wf_opt = audio.current_waveform();
+        let elapsed_secs = audio.elapsed().as_secs_f64();
+        let total_secs = audio.total_duration_secs() as f64;
+        let progress = if total_secs > 0.0 {
+            (elapsed_secs / total_secs).clamp(0.0, 1.0) as f32
         } else {
-            peaks_ref = vec![0.3; width * 2];
-            &peaks_ref
+            0.0
         };
 
-        if height == 1 {
-            // Normal line with playhead for single-row progress bar
-            for col in 0..area.width {
-                let x = area.left() + col;
-                let is_played = col < head_col;
-                let is_head = col == head_col;
+        let peaks: &[f32] = match wf_opt.as_ref() {
+            Some(wf) => &wf.peaks,
+            None => &[],
+        };
 
-                let (symbol, style) = if total_secs <= 0.001 {
-                    ("─", Style::default().fg(self.theme.muted))
-                } else if is_head {
-                    ("●", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD))
-                } else if is_played {
-                    ("━", Style::default().fg(self.theme.accent))
-                } else {
-                    ("─", Style::default().fg(self.theme.muted))
-                };
+        let (ar, ag, ab) = ThemeManager::get_accent_rgb();
+        let (mr, mg, mb) = ThemeManager::get_muted_rgb();
+        let (hr, hg, hb) = ThemeManager::get_highlight_rgb();
 
-                let cell = &mut buf[(x, area.top())];
-                cell.set_symbol(symbol);
-                cell.set_style(style);
+        if peaks.is_empty() {
+            // Draw a subtle placeholder seek bar matching Omarchy theme
+            let track_color = gtk::gdk::RGBA::new(hr as f32, hg as f32, hb as f32, 0.6);
+            snapshot.append_color(
+                &track_color,
+                &gtk::graphene::Rect::new(0.0, height * 0.5 - 1.5, width, 3.0),
+            );
+
+            if progress > 0.0 {
+                let fill_color = gtk::gdk::RGBA::new(ar as f32, ag as f32, ab as f32, 0.92);
+                snapshot.append_color(
+                    &fill_color,
+                    &gtk::graphene::Rect::new(0.0, height * 0.5 - 1.5, width * progress, 3.0),
+                );
             }
             return;
         }
 
-        // High-fidelity btop-style 2x4 sub-pixel Braille canvas rasterizer:
-        // Every time slice (px) renders a solid, consistent vertical column of Braille dots
-        // from y_top to y_bot so dot density never varies or clumps.
-        let canvas_w = width * 2;
-        let canvas_h = height * 4;
-        let center_top = (canvas_h / 2).saturating_sub(1) as isize;
-        let center_bot = (canvas_h / 2) as isize;
-        let max_half = center_top.max(1) as f32;
+        let played_color = gtk::gdk::RGBA::new(ar as f32, ag as f32, ab as f32, 0.95);
+        let unplayed_color = gtk::gdk::RGBA::new(mr as f32, mg as f32, mb as f32, 0.40);
 
-        // Boolean sub-pixel raster grid
-        let mut grid = vec![false; canvas_w * canvas_h];
+        let bar_width = 1.5f32;
+        let spacing = 1.0f32;
+        let pitch = bar_width + spacing;
+        let num_bars = ((width / pitch).floor() as usize).max(20);
+        let actual_spacing = if num_bars > 1 {
+            (width - (num_bars as f32 * bar_width)) / (num_bars as f32 - 1.0)
+        } else {
+            spacing
+        };
 
-        for px in 0..canvas_w {
-            let t0 = px as f32 / (canvas_w as f32);
-            let t1 = (px + 1) as f32 / (canvas_w as f32);
-            let t_mid = (t0 + t1) * 0.5;
-            let amp = Self::sample_peak(peaks, t0)
-                .max(Self::sample_peak(peaks, t_mid))
-                .max(Self::sample_peak(peaks, t1))
-                .clamp(0.0, 1.0);
+        for i in 0..num_bars {
+            let t = i as f64 / (num_bars - 1).max(1) as f64;
+            let peak_idx = ((t * (peaks.len() - 1) as f64).round() as usize).min(peaks.len() - 1);
+            let val = peaks[peak_idx];
+            let bar_h = (val * (height - 4.0)).max(2.0);
+            let x = i as f32 * (bar_width + actual_spacing);
+            let y = (height - bar_h) * 0.5;
 
-            let half = (amp * max_half).round() as isize;
-            let y_top = (center_top - half).clamp(0, (canvas_h - 1) as isize) as usize;
-            let y_bot = (center_bot + half).clamp(0, (canvas_h - 1) as isize) as usize;
-
-            for y in y_top..=y_bot {
-                grid[y * canvas_w + px] = true;
-            }
-        }
-
-        // Render Braille character cells
-        for row in 0..height {
-            let y = area.top() + row as u16;
-            for col in 0..width {
-                let x = area.left() + col as u16;
-
-                let mut mask = 0u8;
-                for dx in 0..2 {
-                    let px = col * 2 + dx;
-                    for dy in 0..4 {
-                        let py = row * 4 + dy;
-                        if grid[py * canvas_w + px] {
-                            let bit = match (dx, dy) {
-                                (0, 0) => 0x01,
-                                (0, 1) => 0x02,
-                                (0, 2) => 0x04,
-                                (0, 3) => 0x40,
-                                (1, 0) => 0x08,
-                                (1, 1) => 0x10,
-                                (1, 2) => 0x20,
-                                (1, 3) => 0x80,
-                                _ => 0,
-                            };
-                            mask |= bit;
-                        }
-                    }
-                }
-
-                let is_played = (col as u16) < head_col;
-                let is_head = (col as u16) == head_col;
-
-                let style = if is_head {
-                    Style::default().fg(self.theme.bright_yellow).add_modifier(Modifier::BOLD)
-                } else if is_played {
-                    Style::default().fg(self.theme.accent)
-                } else {
-                    Style::default().fg(self.theme.muted)
-                };
-
-                let cell = &mut buf[(x, y)];
-                if mask != 0 {
-                    if let Some(ch) = char::from_u32(0x2800 + mask as u32) {
-                        let mut buf_str = [0u8; 4];
-                        let s = ch.encode_utf8(&mut buf_str);
-                        cell.set_symbol(s);
-                        cell.set_style(style);
-                    }
-                } else {
-                    cell.set_symbol(" ");
-                }
-            }
+            let color = if (x / width) <= progress {
+                &played_color
+            } else {
+                &unplayed_color
+            };
+            snapshot.append_color(color, &gtk::graphene::Rect::new(x, y, bar_width, bar_h));
         }
     }
 }

@@ -53,36 +53,53 @@ impl PlaylistsManager {
 
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::playlists_path();
-        let file = std::fs::File::create(path)?;
-        serde_json::to_writer_pretty(file, self)?;
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path)?;
+            let mut writer = std::io::BufWriter::with_capacity(16 * 1024, file);
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            use std::io::Write;
+            writer.flush()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
+    }
+
+    pub fn save_async(&self) {
+        let snapshot = self.clone();
+        std::thread::Builder::new()
+            .name("omaflac-pl-save".into())
+            .spawn(move || {
+                let _ = snapshot.save();
+            })
+            .ok();
     }
 
     pub fn create_playlist(&mut self, name: &str) -> String {
         let playlist = Playlist::new(name);
         let id = playlist.id.clone();
         self.playlists.push(playlist);
-        self.save().ok();
+        self.save_async();
         id
     }
 
     pub fn delete_playlist(&mut self, id: &str) {
         self.playlists.retain(|p| p.id != id);
-        self.save().ok();
+        self.save_async();
     }
 
     pub fn rename_playlist(&mut self, id: &str, new_name: &str) {
         if let Some(p) = self.playlists.iter_mut().find(|p| p.id == id) {
             p.name = new_name.to_string();
-            self.save().ok();
+            self.save_async();
         }
     }
 
     pub fn add_track(&mut self, playlist_id: &str, track_id: &str) {
         if let Some(p) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
-            if !p.track_ids.contains(&track_id.to_string()) {
+            if !p.track_ids.iter().any(|id| id == track_id) {
                 p.track_ids.push(track_id.to_string());
-                self.save().ok();
+                self.save_async();
             }
         }
     }
@@ -91,21 +108,20 @@ impl PlaylistsManager {
         if let Some(p) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
             if index < p.track_ids.len() {
                 p.track_ids.remove(index);
-                self.save().ok();
+                self.save_async();
             }
         }
     }
 
     pub fn toggle_favorite(&mut self, track_id: &str) -> bool {
-        let tid = track_id.to_string();
-        let is_fav = if let Some(pos) = self.favorites.iter().position(|id| id == &tid) {
+        let is_fav = if let Some(pos) = self.favorites.iter().position(|id| id == track_id) {
             self.favorites.remove(pos);
             false
         } else {
-            self.favorites.push(tid);
+            self.favorites.push(track_id.to_string());
             true
         };
-        self.save().ok();
+        self.save_async();
         is_fav
     }
 
@@ -114,13 +130,15 @@ impl PlaylistsManager {
     }
 
     pub fn add_recently_played(&mut self, track_id: &str) {
-        let tid = track_id.to_string();
-        self.recently_played.retain(|id| id != &tid);
-        self.recently_played.insert(0, tid);
+        if self.recently_played.first().map(|s| s.as_str()) == Some(track_id) {
+            return;
+        }
+        self.recently_played.retain(|id| id != track_id);
+        self.recently_played.insert(0, track_id.to_string());
         if self.recently_played.len() > 100 {
             self.recently_played.truncate(100);
         }
-        self.save().ok();
+        self.save_async();
     }
 
     pub fn get_playlist(&self, id: &str) -> Option<&Playlist> {

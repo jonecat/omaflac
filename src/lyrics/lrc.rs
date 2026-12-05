@@ -19,6 +19,32 @@ pub struct LyricsWindow<'a> {
     pub is_instrumental_gap: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsWindow5<'a> {
+    pub prev2: Option<&'a LyricLine>,
+    pub prev1: Option<&'a LyricLine>,
+    pub curr: Option<&'a LyricLine>,
+    pub next1: Option<&'a LyricLine>,
+    pub next2: Option<&'a LyricLine>,
+    pub is_instrumental_gap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsWindow11<'a> {
+    pub prev5: Option<&'a LyricLine>,
+    pub prev4: Option<&'a LyricLine>,
+    pub prev3: Option<&'a LyricLine>,
+    pub prev2: Option<&'a LyricLine>,
+    pub prev1: Option<&'a LyricLine>,
+    pub curr: Option<&'a LyricLine>,
+    pub next1: Option<&'a LyricLine>,
+    pub next2: Option<&'a LyricLine>,
+    pub next3: Option<&'a LyricLine>,
+    pub next4: Option<&'a LyricLine>,
+    pub next5: Option<&'a LyricLine>,
+    pub is_instrumental_gap: bool,
+}
+
 impl SyncedLyrics {
     pub fn from_lrc(content: &str) -> Option<Self> {
         let mut lines = Vec::new();
@@ -69,7 +95,11 @@ impl SyncedLyrics {
                 continue;
             }
 
-            let lyric_text = line[text_start_idx..].trim().to_string();
+            let lyric_text = line[text_start_idx..]
+                .replace('\u{a0}', " ")
+                .replace('\u{3000}', " ")
+                .trim()
+                .to_string();
 
             for ts in timestamps {
                 let adjusted_ms = if offset_ms != 0 {
@@ -115,23 +145,36 @@ impl SyncedLyrics {
     }
 
     fn parse_timestamp(tag: &str) -> Option<Duration> {
-        // Formats: mm:ss.xx, mm:ss.xxx, mm:ss
+        // Formats: mm:ss.xx, mm:ss.xxx, mm:ss.x, mm:ss, mm:ss:xx
         let parts: Vec<&str> = tag.split(':').collect();
-        if parts.len() != 2 {
-            return None;
-        }
+        let (mins, secs, frac_opt) = match parts.as_slice() {
+            [m, rest] => {
+                let mins: u64 = m.trim().parse().ok()?;
+                let sec_parts: Vec<&str> = rest.split('.').collect();
+                match sec_parts.as_slice() {
+                    [s] => (mins, s.trim().parse::<u64>().ok()?, None),
+                    [s, f] => (mins, s.trim().parse::<u64>().ok()?, Some(f.trim())),
+                    _ => return None,
+                }
+            }
+            [m, s, f] => (
+                m.trim().parse::<u64>().ok()?,
+                s.trim().parse::<u64>().ok()?,
+                Some(f.trim()),
+            ),
+            _ => return None,
+        };
 
-        let mins: u64 = parts[0].trim().parse().ok()?;
-        let sec_parts: Vec<&str> = parts[1].split('.').collect();
-
-        let secs: u64 = sec_parts[0].trim().parse().ok()?;
-        let millis: u64 = if sec_parts.len() == 2 {
-            let frac_str = sec_parts[1].trim();
-            match frac_str.len() {
-                1 => frac_str.parse::<u64>().ok()? * 100,
-                2 => frac_str.parse::<u64>().ok()? * 10,
-                3 => frac_str.parse::<u64>().ok()?,
-                _ => frac_str[..3].parse::<u64>().ok()?,
+        let millis: u64 = if let Some(frac_str) = frac_opt {
+            if frac_str.is_empty() {
+                0
+            } else {
+                match frac_str.len() {
+                    1 => frac_str.parse::<u64>().ok()? * 100,
+                    2 => frac_str.parse::<u64>().ok()? * 10,
+                    3 => frac_str.parse::<u64>().ok()?,
+                    _ => frac_str[..3].parse::<u64>().ok()?,
+                }
             }
         } else {
             0
@@ -139,6 +182,126 @@ impl SyncedLyrics {
 
         let total_ms = mins * 60_000 + secs * 1_000 + millis;
         Some(Duration::from_millis(total_ms))
+    }
+
+    /// Calculate (prev2, prev1, curr, next1, next2) lines relative to elapsed playback position.
+    pub fn get_window_5(&self, elapsed: Duration) -> LyricsWindow5<'_> {
+        if self.lines.is_empty() {
+            return LyricsWindow5 {
+                prev2: None,
+                prev1: None,
+                curr: None,
+                next1: None,
+                next2: None,
+                is_instrumental_gap: false,
+            };
+        }
+
+        let curr_idx = match self.lines.binary_search_by(|line| line.timestamp.cmp(&elapsed)) {
+            Ok(idx) => Some(idx),
+            Err(0) => None,
+            Err(idx) => Some(idx - 1),
+        };
+
+        let curr = curr_idx.map(|idx| &self.lines[idx]);
+        let prev1 = curr_idx.and_then(|idx| if idx > 0 { Some(&self.lines[idx - 1]) } else { None });
+        let prev2 = curr_idx.and_then(|idx| if idx > 1 { Some(&self.lines[idx - 2]) } else { None });
+
+        let next1_idx = curr_idx.map(|idx| idx + 1).unwrap_or(0);
+        let next1 = if next1_idx < self.lines.len() {
+            Some(&self.lines[next1_idx])
+        } else {
+            None
+        };
+        let next2 = if next1_idx + 1 < self.lines.len() {
+            Some(&self.lines[next1_idx + 1])
+        } else {
+            None
+        };
+
+        let is_instrumental_gap = if let (Some(c), Some(n)) = (curr, next1) {
+            let gap_duration = n.timestamp.saturating_sub(c.timestamp);
+            let elapsed_since_curr = elapsed.saturating_sub(c.timestamp);
+            gap_duration >= Duration::from_secs(8) && elapsed_since_curr >= Duration::from_secs(4)
+        } else if curr.is_none() && next1.is_some() {
+            true
+        } else {
+            false
+        };
+
+        LyricsWindow5 {
+            prev2,
+            prev1,
+            curr,
+            next1,
+            next2,
+            is_instrumental_gap,
+        }
+    }
+
+    /// Calculate up to 11 lines (5 before, curr, 5 after) for expanded lyrics view
+    pub fn get_window_11(&self, elapsed: Duration) -> LyricsWindow11<'_> {
+        if self.lines.is_empty() {
+            return LyricsWindow11 {
+                prev5: None,
+                prev4: None,
+                prev3: None,
+                prev2: None,
+                prev1: None,
+                curr: None,
+                next1: None,
+                next2: None,
+                next3: None,
+                next4: None,
+                next5: None,
+                is_instrumental_gap: false,
+            };
+        }
+
+        let curr_idx = match self.lines.binary_search_by(|line| line.timestamp.cmp(&elapsed)) {
+            Ok(idx) => Some(idx),
+            Err(0) => None,
+            Err(idx) => Some(idx - 1),
+        };
+
+        let curr = curr_idx.map(|idx| &self.lines[idx]);
+        let prev1 = curr_idx.and_then(|idx| if idx >= 1 { Some(&self.lines[idx - 1]) } else { None });
+        let prev2 = curr_idx.and_then(|idx| if idx >= 2 { Some(&self.lines[idx - 2]) } else { None });
+        let prev3 = curr_idx.and_then(|idx| if idx >= 3 { Some(&self.lines[idx - 3]) } else { None });
+        let prev4 = curr_idx.and_then(|idx| if idx >= 4 { Some(&self.lines[idx - 4]) } else { None });
+        let prev5 = curr_idx.and_then(|idx| if idx >= 5 { Some(&self.lines[idx - 5]) } else { None });
+
+        let next1_idx = curr_idx.map(|idx| idx + 1).unwrap_or(0);
+        let next1 = self.lines.get(next1_idx);
+        let next2 = self.lines.get(next1_idx + 1);
+        let next3 = self.lines.get(next1_idx + 2);
+        let next4 = self.lines.get(next1_idx + 3);
+        let next5 = self.lines.get(next1_idx + 4);
+
+        let is_instrumental_gap = if let (Some(c), Some(n)) = (curr, next1) {
+            let gap_duration = n.timestamp.saturating_sub(c.timestamp);
+            let elapsed_since_curr = elapsed.saturating_sub(c.timestamp);
+            gap_duration >= Duration::from_secs(8) && elapsed_since_curr >= Duration::from_secs(4)
+        } else if curr.is_none() && next1.is_some() {
+            true
+        } else {
+            false
+        };
+
+        LyricsWindow11 {
+            prev5,
+            prev4,
+            prev3,
+            prev2,
+            prev1,
+            curr,
+            next1,
+            next2,
+            next3,
+            next4,
+            next5,
+            is_instrumental_gap,
+        }
     }
 
     /// Calculate (previous, current, next) lines relative to elapsed playback position.

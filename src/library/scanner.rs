@@ -7,6 +7,7 @@ use walkdir::WalkDir;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "flac", "mp3", "ogg", "oga", "wav", "wave", "m4a", "aac", "opus", "alac", "aiff", "aif",
+    "ape", "dsf", "dff", "dsd",
 ];
 
 #[derive(Debug, Clone)]
@@ -382,6 +383,16 @@ impl Scanner {
         let folder_has_cover = parent_dir.map(Self::has_folder_cover).unwrap_or(false);
         let (file_size, modified_secs) = Self::extract_file_stat(path);
 
+        let custom_meta = if crate::audio::decoder::is_custom_format(path) {
+            crate::audio::decoder::read_custom_metadata(path)
+        } else {
+            None
+        };
+
+        let dr_cached = crate::audio::dynamic_range::DynamicRangeManager::shared()
+            .get(&id, path)
+            .map(|r| r.score);
+
         // Try reading with Lofty
         if let Ok(tagged_file) = Probe::open(path).and_then(|p| p.read()) {
             let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
@@ -434,10 +445,31 @@ impl Scanner {
             let has_embedded_cover = tag.map(|t| !t.pictures().is_empty()).unwrap_or(false);
             let has_cover_art = has_embedded_cover || folder_has_cover;
 
-            let duration_secs = properties.duration().as_secs();
-            let sample_rate = properties.sample_rate();
-            let bit_depth = properties.bit_depth();
-            let bitrate_kbps = properties.audio_bitrate();
+            let mut duration_secs = properties.duration().as_secs();
+            let mut sample_rate = properties.sample_rate();
+            let mut bit_depth = properties.bit_depth();
+            let mut bitrate_kbps = properties.audio_bitrate();
+
+            let format_str = if ext == "dsf" || ext == "dff" || ext == "dsd" {
+                "DSD".to_string()
+            } else {
+                ext.to_uppercase()
+            };
+
+            if let Some(ref cm) = custom_meta {
+                if duration_secs == 0 && cm.duration_secs > 0 {
+                    duration_secs = cm.duration_secs;
+                }
+                if cm.sample_rate.is_some() {
+                    sample_rate = cm.sample_rate;
+                }
+                if cm.bit_depth.is_some() {
+                    bit_depth = cm.bit_depth;
+                }
+                if cm.bitrate_kbps.is_some() && bitrate_kbps.is_none() {
+                    bitrate_kbps = cm.bitrate_kbps;
+                }
+            }
 
             return Some(Track {
                 id,
@@ -452,17 +484,30 @@ impl Scanner {
                 track_number,
                 disc_number,
                 duration_secs,
-                format: ext.to_uppercase(),
+                format: format_str,
                 sample_rate,
                 bit_depth,
                 bitrate_kbps,
                 has_cover_art,
                 file_size,
                 modified_secs,
+                dynamic_range: dr_cached,
             });
         }
 
         // Fallback if metadata cannot be parsed by lofty
+        let (duration_secs, sample_rate, bit_depth, bitrate_kbps) = if let Some(ref cm) = custom_meta {
+            (cm.duration_secs, cm.sample_rate, cm.bit_depth, cm.bitrate_kbps)
+        } else {
+            (0, None, None, None)
+        };
+
+        let format_str = if ext == "dsf" || ext == "dff" || ext == "dsd" {
+            "DSD".to_string()
+        } else {
+            ext.to_uppercase()
+        };
+
         Some(Track {
             id,
             path: path.to_path_buf(),
@@ -488,14 +533,15 @@ impl Scanner {
             release_date: None,
             track_number: None,
             disc_number: None,
-            duration_secs: 0,
-            format: ext.to_uppercase(),
-            sample_rate: None,
-            bit_depth: None,
-            bitrate_kbps: None,
+            duration_secs,
+            format: format_str,
+            sample_rate,
+            bit_depth,
+            bitrate_kbps,
             has_cover_art: folder_has_cover,
             file_size,
             modified_secs,
+            dynamic_range: dr_cached,
         })
     }
 

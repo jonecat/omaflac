@@ -39,7 +39,7 @@ print_banner() {
     printf "  ${GREEN}${BOLD}██║   ██║██║╚██╔╝██║██╔══██║${CYAN}██╔══╝  ██║     ██╔══██║██║     ${RESET}\n"
     printf "  ${GREEN}${BOLD}╚██████╔╝██║ ╚═╝ ██║██║  ██║${CYAN}██║     ███████╗██║  ██║╚██████╗${RESET}\n"
     printf "  ${GREEN}${BOLD} ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝${CYAN}╚═╝     ╚══════╝╚═╝  ╚═╝ ╚═════╝${RESET}\n"
-    printf "  ${DIM}Audiophile Terminal Music Player  •  Created by Jon Lawrence${RESET}\n\n"
+    printf "  ${DIM}Audiophile Desktop Music Player  •  Created by Jon Lawrence${RESET}\n\n"
 }
 
 info() {
@@ -116,7 +116,7 @@ else
     fi
 fi
 
-# Linux-specific audio build dependencies (pkg-config + ALSA development headers for CPAL)
+# Linux-specific audio and GUI build dependencies (pkg-config, ALSA, GTK4)
 if [ "$PLATFORM" = "linux" ]; then
     if ! command -v pkg-config >/dev/null 2>&1; then
         MISSING_DEPS+=("pkg-config")
@@ -131,6 +131,15 @@ if [ "$PLATFORM" = "linux" ]; then
 
     if [ "$ALSA_FOUND" -eq 0 ]; then
         MISSING_DEPS+=("ALSA development headers (alsa-lib / libasound2-dev)")
+    fi
+
+    GTK4_FOUND=0
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4 2>/dev/null; then
+        GTK4_FOUND=1
+    fi
+
+    if [ "$GTK4_FOUND" -eq 0 ]; then
+        MISSING_DEPS+=("GTK4 development headers (gtk4 / libgtk-4-dev / gtk4-devel)")
     fi
 fi
 
@@ -162,25 +171,25 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
         # Linux distro-specific package manager suggestions
         if [[ "$DISTRO" == "arch" || "$DISTRO" == "omarchy" || "$DISTRO" == "manjaro" || "$DISTRO" == "endeavouros" || "$DISTRO_LIKE" == *"arch"* ]] || command -v pacman >/dev/null 2>&1; then
             printf "  ${CYAN}# Omarchy / Arch Linux:${RESET}\n"
-            printf "  sudo pacman -S --needed base-devel pkgconf alsa-lib git rust\n\n"
+            printf "  sudo pacman -S --needed base-devel pkgconf alsa-lib gtk4 git rust\n\n"
         elif [[ "$DISTRO" == "ubuntu" || "$DISTRO" == "debian" || "$DISTRO" == "pop" || "$DISTRO" == "linuxmint" || "$DISTRO_LIKE" == *"debian"* || "$DISTRO_LIKE" == *"ubuntu"* ]] || command -v apt-get >/dev/null 2>&1; then
             printf "  ${CYAN}# Debian / Ubuntu / Pop!_OS / Mint:${RESET}\n"
-            printf "  sudo apt update && sudo apt install -y build-essential pkg-config libasound2-dev git curl\n\n"
+            printf "  sudo apt update && sudo apt install -y build-essential pkg-config libasound2-dev libgtk-4-dev git curl\n\n"
         elif [[ "$DISTRO" == "fedora" || "$DISTRO" == "rhel" || "$DISTRO" == "centos" || "$DISTRO_LIKE" == *"fedora"* || "$DISTRO_LIKE" == *"rhel"* ]] || command -v dnf >/dev/null 2>&1; then
             printf "  ${CYAN}# Fedora / RHEL:${RESET}\n"
-            printf "  sudo dnf install -y gcc make pkgconf-pkg-config alsa-lib-devel git curl\n\n"
+            printf "  sudo dnf install -y gcc make pkgconf-pkg-config alsa-lib-devel gtk4-devel git curl\n\n"
         elif [[ "$DISTRO" == "opensuse"* || "$DISTRO_LIKE" == *"suse"* ]] || command -v zypper >/dev/null 2>&1; then
             printf "  ${CYAN}# openSUSE:${RESET}\n"
-            printf "  sudo zypper install -y gcc make pkg-config alsa-devel git curl\n\n"
+            printf "  sudo zypper install -y gcc make pkg-config alsa-devel gtk4-devel git curl\n\n"
         elif [[ "$DISTRO" == "alpine" ]] || command -v apk >/dev/null 2>&1; then
             printf "  ${CYAN}# Alpine Linux:${RESET}\n"
-            printf "  sudo apk add build-base pkgconf alsa-lib-dev git curl\n\n"
+            printf "  sudo apk add build-base pkgconf alsa-lib-dev gtk4-dev git curl\n\n"
         elif [[ "$DISTRO" == "void" ]] || command -v xbps-install >/dev/null 2>&1; then
             printf "  ${CYAN}# Void Linux:${RESET}\n"
-            printf "  sudo xbps-install -S base-devel pkg-config alsa-lib-devel git curl\n\n"
+            printf "  sudo xbps-install -S base-devel pkg-config alsa-lib-devel gtk4-devel git curl\n\n"
         else
             printf "  ${CYAN}# Install system packages using your distribution's package manager:${RESET}\n"
-            printf "  - git, C compiler (gcc/clang), pkg-config, and ALSA development headers (alsa-lib / libasound2-dev)\n\n"
+            printf "  - git, C compiler (gcc/clang), pkg-config, ALSA headers (alsa-lib), and GTK4 headers (gtk4 / libgtk-4-dev)\n\n"
         fi
     fi
 
@@ -221,11 +230,32 @@ info "Compiling OmaFLAC in release mode (this may take a minute)..."
     cargo build --release
 )
 
-# 5. Install Binary
+# 5. Install Binary and Desktop Integration
 mkdir -p "$INSTALL_DIR"
 rm -f "$INSTALL_DIR/$BIN_NAME"
 cp "$SRC_DIR/target/release/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
 chmod +x "$INSTALL_DIR/$BIN_NAME"
+
+# Install Desktop entry & Application Icon (Linux)
+if [ "$PLATFORM" = "linux" ]; then
+    DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+    mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
+
+    if [ -f "$SRC_DIR/assets/omaflac.desktop" ]; then
+        cp "$SRC_DIR/assets/omaflac.desktop" "$DESKTOP_DIR/omaflac.desktop"
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+        fi
+    fi
+
+    if [ -f "$SRC_DIR/assets/omaflac.svg" ]; then
+        cp "$SRC_DIR/assets/omaflac.svg" "$ICON_DIR/omaflac.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" 2>/dev/null || true
+        fi
+    fi
+fi
 
 printf "\n"
 success "${BOLD}OmaFLAC has been installed to ${INSTALL_DIR}/${BIN_NAME}${RESET}"
