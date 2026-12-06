@@ -563,9 +563,9 @@ impl App {
             ViewMode::Artists => {
                 let artists = self.library.artists();
                 let artist = artists.get(self.artists_selected_idx)?;
-                let albums = self.library.albums_by_artist(artist);
-                let album = albums.get(self.artists_album_idx)?;
-                let songs = self.library.tracks_by_artist_and_album(artist, album);
+                let songs = self
+                    .library
+                    .tracks_for_artist_album_selection(artist, self.artists_album_idx);
                 songs.get(self.artists_song_idx).copied().cloned()
             }
             ViewMode::Albums => {
@@ -1417,7 +1417,10 @@ impl App {
                         if let Some(art) = artists.get(self.artists_selected_idx) {
                             let albums = self.library.albums_by_artist(art);
                             if !albums.is_empty() {
-                                self.artists_album_idx = (self.artists_album_idx + 1).min(albums.len() - 1);
+                                // Index 0 is "All", indices 1..=albums.len() are the albums
+                                let total_entries = albums.len() + 1;
+                                self.artists_album_idx =
+                                    (self.artists_album_idx + 1).min(total_entries - 1);
                                 self.artists_song_idx = 0;
                                 self.artists_song_scroll_offset = 0;
                                 Self::sync_scroll(self.artists_album_idx, &mut self.artists_album_scroll_offset, vis_0);
@@ -1427,13 +1430,12 @@ impl App {
                     ArtistColumn::Songs => {
                         let artists = self.library.artists();
                         if let Some(art) = artists.get(self.artists_selected_idx) {
-                            let albums = self.library.albums_by_artist(art);
-                            if let Some(alb) = albums.get(self.artists_album_idx) {
-                                let songs = self.library.tracks_by_artist_and_album(art, alb);
-                                if !songs.is_empty() {
-                                    self.artists_song_idx = (self.artists_song_idx + 1).min(songs.len() - 1);
-                                    Self::sync_scroll(self.artists_song_idx, &mut self.artists_song_scroll_offset, vis_0);
-                                }
+                            let songs = self
+                                .library
+                                .tracks_for_artist_album_selection(art, self.artists_album_idx);
+                            if !songs.is_empty() {
+                                self.artists_song_idx = (self.artists_song_idx + 1).min(songs.len() - 1);
+                                Self::sync_scroll(self.artists_song_idx, &mut self.artists_song_scroll_offset, vis_0);
                             }
                         }
                     }
@@ -1441,16 +1443,13 @@ impl App {
                 KeyCode::Enter => {
                     let artists = self.library.artists();
                     if let Some(art) = artists.get(self.artists_selected_idx) {
-                        let albums = self.library.albums_by_artist(art);
-                        if let Some(alb) = albums.get(self.artists_album_idx) {
-                            let songs: Vec<Track> = self
-                                .library
-                                .tracks_by_artist_and_album(art, alb)
-                                .into_iter()
-                                .cloned()
-                                .collect();
-                            self.play_queue_at(songs, self.artists_song_idx);
-                        }
+                        let songs: Vec<Track> = self
+                            .library
+                            .tracks_for_artist_album_selection(art, self.artists_album_idx)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        self.play_queue_at(songs, self.artists_song_idx);
                     }
                 }
                 _ => {}
@@ -2073,16 +2072,16 @@ impl App {
                                     // Play clicked song on double-click / re-click!
                                     let artists = self.library.artists();
                                     if let Some(art) = artists.get(self.artists_selected_idx) {
-                                        let albums = self.library.albums_by_artist(art);
-                                        if let Some(alb) = albums.get(self.artists_album_idx) {
-                                            let songs: Vec<Track> = self
-                                                .library
-                                                .tracks_by_artist_and_album(art, alb)
-                                                .into_iter()
-                                                .cloned()
-                                                .collect();
-                                            self.play_queue_at(songs, t.item_index);
-                                        }
+                                        let songs: Vec<Track> = self
+                                            .library
+                                            .tracks_for_artist_album_selection(
+                                                art,
+                                                self.artists_album_idx,
+                                            )
+                                            .into_iter()
+                                            .cloned()
+                                            .collect();
+                                        self.play_queue_at(songs, t.item_index);
                                     }
                                 } else {
                                     self.artists_song_idx = t.item_index;
@@ -2400,7 +2399,10 @@ impl App {
                         let artists = self.library.artists();
                         let count = artists
                             .get(self.artists_selected_idx)
-                            .map(|art| self.library.albums_by_artist(art).len())
+                            .map(|art| {
+                                let n = self.library.albums_by_artist(art).len();
+                                if n > 0 { n + 1 } else { 0 }
+                            })
                             .unwrap_or(0);
                         Self::scroll_pane(is_up, &mut self.artists_album_scroll_offset, count, vis_0);
                     }
@@ -2408,11 +2410,10 @@ impl App {
                         let artists = self.library.artists();
                         let count = artists
                             .get(self.artists_selected_idx)
-                            .and_then(|art| {
-                                let albums = self.library.albums_by_artist(art);
-                                albums
-                                    .get(self.artists_album_idx)
-                                    .map(|alb| self.library.tracks_by_artist_and_album(art, alb).len())
+                            .map(|art| {
+                                self.library
+                                    .tracks_for_artist_album_selection(art, self.artists_album_idx)
+                                    .len()
                             })
                             .unwrap_or(0);
                         Self::scroll_pane(is_up, &mut self.artists_song_scroll_offset, count, vis_0);
@@ -2549,20 +2550,23 @@ impl App {
     fn with_preserved_selections<F: FnOnce(&mut Library)>(&mut self, mutate: F) {
         let prev_artists = self.library.artists();
         let cur_artist = prev_artists.get(self.artists_selected_idx).cloned();
-        let cur_artist_album = cur_artist.as_ref().and_then(|art| {
-            self.library
-                .albums_by_artist(art)
-                .get(self.artists_album_idx)
-                .cloned()
-        });
-        let cur_artist_song_id = match (&cur_artist, &cur_artist_album) {
-            (Some(art), Some(alb)) => self
-                .library
-                .tracks_by_artist_and_album(art, alb)
-                .get(self.artists_song_idx)
-                .map(|t| t.id.clone()),
-            _ => None,
+        let cur_artist_album_is_all = self.artists_album_idx == 0;
+        let cur_artist_album = if cur_artist_album_is_all {
+            None
+        } else {
+            cur_artist.as_ref().and_then(|art| {
+                self.library
+                    .albums_by_artist(art)
+                    .get(self.artists_album_idx - 1)
+                    .cloned()
+            })
         };
+        let cur_artist_song_id = cur_artist.as_ref().and_then(|art| {
+            self.library
+                .tracks_for_artist_album_selection(art, self.artists_album_idx)
+                .get(self.artists_song_idx)
+                .map(|t| t.id.clone())
+        });
 
         let prev_albums = self.library.all_albums();
         let cur_album_key = prev_albums
@@ -2606,29 +2610,31 @@ impl App {
                     self.artists_album_idx = 0;
                     self.artists_song_idx = 0;
                 } else {
-                    if let Some(alb) = &cur_artist_album {
+                    if cur_artist_album_is_all {
+                        self.artists_album_idx = 0;
+                    } else if let Some(alb) = &cur_artist_album {
                         if let Some(pos) = new_albums.iter().position(|a| a == alb) {
-                            self.artists_album_idx = pos;
+                            self.artists_album_idx = pos + 1;
                         } else {
-                            self.artists_album_idx = self.artists_album_idx.min(new_albums.len() - 1);
+                            self.artists_album_idx = self.artists_album_idx.min(new_albums.len());
                         }
                     } else {
-                        self.artists_album_idx = self.artists_album_idx.min(new_albums.len() - 1);
+                        self.artists_album_idx = self.artists_album_idx.min(new_albums.len());
                     }
 
-                    if let Some(sel_alb) = new_albums.get(self.artists_album_idx) {
-                        let new_songs = self.library.tracks_by_artist_and_album(sel_art, sel_alb);
-                        if new_songs.is_empty() {
-                            self.artists_song_idx = 0;
-                        } else if let Some(song_id) = &cur_artist_song_id {
-                            if let Some(pos) = new_songs.iter().position(|t| &t.id == song_id) {
-                                self.artists_song_idx = pos;
-                            } else {
-                                self.artists_song_idx = self.artists_song_idx.min(new_songs.len() - 1);
-                            }
+                    let new_songs = self
+                        .library
+                        .tracks_for_artist_album_selection(sel_art, self.artists_album_idx);
+                    if new_songs.is_empty() {
+                        self.artists_song_idx = 0;
+                    } else if let Some(song_id) = &cur_artist_song_id {
+                        if let Some(pos) = new_songs.iter().position(|t| &t.id == song_id) {
+                            self.artists_song_idx = pos;
                         } else {
                             self.artists_song_idx = self.artists_song_idx.min(new_songs.len() - 1);
                         }
+                    } else {
+                        self.artists_song_idx = self.artists_song_idx.min(new_songs.len() - 1);
                     }
                 }
             }

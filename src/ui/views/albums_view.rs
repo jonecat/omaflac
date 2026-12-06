@@ -155,13 +155,14 @@ impl<'a> AlbumsView<'a> {
             }
 
             let yr_str = album.year.map(|y| format!("{} • ", y)).unwrap_or_default();
-            let meta = format!(" — {} ({}{} trk)", album.artist, yr_str, album.track_count);
+            let suffix = format!(" ({}{} trk)", yr_str, album.track_count);
             let avail_w = inner.width.saturating_sub(1) as usize;
-            let meta_chars = meta.chars().count();
-            let title_avail = avail_w.saturating_sub(meta_chars);
-            let trunc_title: String = album.album.chars().take(title_avail.max(6)).collect();
+            let suffix_chars = suffix.chars().count();
+            let label_avail = avail_w.saturating_sub(suffix_chars);
+            let label = format!("{} - {}", album.artist, album.album);
+            let trunc_label: String = label.chars().take(label_avail.max(6)).collect();
 
-            let full_line = format!(" {}{}", trunc_title, meta);
+            let full_line = format!(" {}{}", trunc_label, suffix);
             let trunc_line: String = full_line.chars().take(inner.width as usize).collect();
             buf.set_string(inner.left(), y, &trunc_line, style);
         }

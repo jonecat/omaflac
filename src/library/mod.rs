@@ -154,21 +154,115 @@ impl Library {
         list
     }
 
+    fn track_chronological_key(track: &Track) -> (u32, String) {
+        let release_str = track
+            .release_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let year_from_date = release_str.and_then(|s| {
+            if s.len() >= 4 {
+                s[..4].parse::<u32>().ok()
+            } else {
+                None
+            }
+        });
+        let year = track.year.or(year_from_date).unwrap_or(u32::MAX);
+        let date_key = match release_str {
+            Some(s) => s.to_string(),
+            None if year != u32::MAX => format!("{:04}", year),
+            None => String::new(),
+        };
+        (year, date_key)
+    }
+
     pub fn albums_by_artist(&self, artist: &str) -> Vec<String> {
-        let mut set = BTreeSet::new();
+        let mut album_dates: HashMap<String, (String, u32, String)> = HashMap::new();
         for track in &self.tracks {
             if track.display_artist().eq_ignore_ascii_case(artist) {
-                set.insert(track.display_album().to_string());
+                let album_name = track.display_album().to_string();
+                let key = album_name.to_lowercase();
+                let (year, date_key) = Self::track_chronological_key(track);
+                album_dates
+                    .entry(key)
+                    .and_modify(|(_, best_year, best_date)| {
+                        if year < *best_year {
+                            *best_year = year;
+                            *best_date = date_key.clone();
+                        } else if year == *best_year && !date_key.is_empty() {
+                            if best_date.is_empty()
+                                || (date_key.len() > best_date.len()
+                                    && date_key.starts_with(best_date.as_str()))
+                                || (date_key.len() == best_date.len() && date_key < *best_date)
+                            {
+                                *best_date = date_key.clone();
+                            }
+                        }
+                    })
+                    .or_insert((album_name, year, date_key));
             }
         }
-        set.into_iter().collect()
+        let mut list: Vec<(String, u32, String)> = album_dates.into_values().collect();
+        list.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        list.into_iter().map(|(name, _, _)| name).collect()
     }
 
     pub fn tracks_by_artist(&self, artist: &str) -> Vec<&Track> {
-        self.tracks
+        let album_order: HashMap<String, usize> = self
+            .albums_by_artist(artist)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, alb)| (alb.to_lowercase(), idx))
+            .collect();
+
+        let mut tracks: Vec<&Track> = self
+            .tracks
             .iter()
             .filter(|t| t.display_artist().eq_ignore_ascii_case(artist))
-            .collect()
+            .collect();
+
+        tracks.sort_by(|a, b| {
+            let rank_a = album_order
+                .get(&a.display_album().to_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rank_b = album_order
+                .get(&b.display_album().to_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX);
+            rank_a
+                .cmp(&rank_b)
+                .then_with(|| a.disc_number.unwrap_or(1).cmp(&b.disc_number.unwrap_or(1)))
+                .then_with(|| {
+                    a.track_number
+                        .unwrap_or(u32::MAX)
+                        .cmp(&b.track_number.unwrap_or(u32::MAX))
+                })
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        tracks
+    }
+
+    /// Returns tracks for an artist given an Artists-view album column index,
+    /// where index `0` represents `"All"` (all tracks by the artist) and
+    /// `1..=albums.len()` correspond to the chronologically sorted albums.
+    pub fn tracks_for_artist_album_selection(&self, artist: &str, album_idx: usize) -> Vec<&Track> {
+        if album_idx == 0 {
+            self.tracks_by_artist(artist)
+        } else {
+            let albums = self.albums_by_artist(artist);
+            match albums.get(album_idx - 1) {
+                Some(alb) => self.tracks_by_artist_and_album(artist, alb),
+                None => Vec::new(),
+            }
+        }
     }
 
     pub fn tracks_by_artist_and_album(&self, artist: &str, album: &str) -> Vec<&Track> {

@@ -72,12 +72,18 @@ impl<'a> ArtistsView<'a> {
         } else {
             Vec::new()
         };
-        let current_album = albums.get(self.selected_album_idx).cloned();
 
-        let songs: Vec<&Track> = match (&current_artist, &current_album) {
-            (Some(art), Some(alb)) => self.library.tracks_by_artist_and_album(art, alb),
-            (Some(art), None) => self.library.tracks_by_artist(art),
-            _ => Vec::new(),
+        let mut album_items: Vec<String> = Vec::new();
+        if !albums.is_empty() {
+            album_items.push("All".to_string());
+            album_items.extend(albums.iter().cloned());
+        }
+
+        let songs: Vec<&Track> = match &current_artist {
+            Some(art) => self
+                .library
+                .tracks_for_artist_album_selection(art, self.selected_album_idx),
+            None => Vec::new(),
         };
 
         // Render Column 1: Artists
@@ -177,9 +183,11 @@ impl<'a> ArtistsView<'a> {
         let content_top2 = inner2.top() + top_pad2;
         let avail_h2 = inner2.height.saturating_sub(top_pad2);
         let rows2 = avail_h2 as usize;
-        let offset2 = self.scroll_album_offset.min(albums.len().saturating_sub(rows2));
+        let offset2 = self
+            .scroll_album_offset
+            .min(album_items.len().saturating_sub(rows2));
 
-        for (i, album) in albums.iter().skip(offset2).take(rows2).enumerate() {
+        for (i, album) in album_items.iter().skip(offset2).take(rows2).enumerate() {
             let actual_idx = offset2 + i;
             let y = content_top2 + i as u16;
             let is_sel = actual_idx == self.selected_album_idx;
@@ -213,7 +221,7 @@ impl<'a> ArtistsView<'a> {
             avail_h2,
             offset2,
             rows2,
-            albums.len(),
+            album_items.len(),
         );
 
         // Render Column 3: Songs

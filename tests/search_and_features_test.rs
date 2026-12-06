@@ -170,6 +170,14 @@ fn test_albums_two_pane_view() {
     // Verify favorite star '★' is rendered in the buffer
     let rendered_text: String = buf.content().iter().map(|c| c.symbol()).collect();
     assert!(rendered_text.contains('★'), "Favorited song in AlbumsView should display ★");
+    assert!(
+        rendered_text.contains("Radiohead - OK Computer"),
+        "AlbumsView should list albums as 'Artist - Album'"
+    );
+    assert!(
+        rendered_text.contains("Pink Floyd - The Dark Side"),
+        "AlbumsView should list albums as 'Artist - Album' even when truncated"
+    );
 }
 
 #[test]
@@ -579,4 +587,119 @@ fn test_adaptive_target_fps_throttling() {
         app.config.visualizer_enabled = false;
         assert_eq!(app.target_fps(), 10, "NowPlaying view with visualizer disabled should throttle to 10 FPS");
     }
+}
+
+#[test]
+fn test_artists_view_chronological_albums_and_all_default() {
+    use omaflac::library::playlist::PlaylistsManager;
+    use omaflac::ui::theme::OmarchyTheme;
+    use omaflac::ui::views::artists_view::{ArtistColumn, ArtistsView};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let make_track = |id: &str, title: &str, album: &str, year: Option<u32>, release_date: Option<&str>, track_num: u32| Track {
+        id: id.into(),
+        path: PathBuf::from(format!("/music/pf/{}/{}.flac", album, id)),
+        title: title.into(),
+        artist: "Pink Floyd".into(),
+        album: album.into(),
+        album_artist: Some("Pink Floyd".into()),
+        genre: Some("Progressive Rock".into()),
+        year,
+        release_date: release_date.map(|s| s.into()),
+        track_number: Some(track_num),
+        disc_number: Some(1),
+        duration_secs: 240,
+        format: "FLAC".into(),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        bitrate_kbps: Some(900),
+        has_cover_art: false,
+        file_size: None,
+        modified_secs: None,
+    };
+
+    let mut lib = Library::default();
+    lib.upsert_tracks(vec![
+        // Intentionally out of chronological order and mixed alphabetical order
+        make_track("t1", "Another Brick in the Wall", "The Wall", Some(1979), Some("1979-11-30"), 1),
+        make_track("t2", "Time", "The Dark Side of the Moon", Some(1973), Some("1973-03-24"), 4),
+        make_track("t3", "Astronomy Domine", "The Piper at the Gates of Dawn", Some(1967), Some("1967-08-05"), 1),
+        make_track("t4", "Shine On You Crazy Diamond", "Wish You Were Here", Some(1975), Some("1975-09-12"), 1),
+        make_track("t5", "Untitled Bootleg Track", "Archive Sessions", None, None, 1),
+    ]);
+
+    // 1. Chronological order: oldest at top, newest at bottom, undated at the very bottom
+    let albums = lib.albums_by_artist("Pink Floyd");
+    assert_eq!(
+        albums,
+        vec![
+            "The Piper at the Gates of Dawn",
+            "The Dark Side of the Moon",
+            "Wish You Were Here",
+            "The Wall",
+            "Archive Sessions",
+        ]
+    );
+
+    // 2. Index 0 is "All" (all tracks by artist in chronological album order)
+    let all_songs = lib.tracks_for_artist_album_selection("Pink Floyd", 0);
+    let all_titles: Vec<&str> = all_songs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(
+        all_titles,
+        vec![
+            "Astronomy Domine",
+            "Time",
+            "Shine On You Crazy Diamond",
+            "Another Brick in the Wall",
+            "Untitled Bootleg Track",
+        ]
+    );
+
+    // 3. Index 1..=N select individual chronologically-ordered albums
+    let oldest_album_songs = lib.tracks_for_artist_album_selection("Pink Floyd", 1);
+    assert_eq!(oldest_album_songs.len(), 1);
+    assert_eq!(oldest_album_songs[0].title, "Astronomy Domine");
+
+    let wall_songs = lib.tracks_for_artist_album_selection("Pink Floyd", 4);
+    assert_eq!(wall_songs.len(), 1);
+    assert_eq!(wall_songs[0].title, "Another Brick in the Wall");
+
+    // 4. ArtistsView renders "All" at index 0 and shows all 5 songs by default (selected_album_idx = 0)
+    let pm = PlaylistsManager::default();
+    let theme = OmarchyTheme::default();
+    let view = ArtistsView {
+        library: &lib,
+        active_column: ArtistColumn::Albums,
+        selected_artist_idx: 0,
+        selected_album_idx: 0,
+        selected_song_idx: 0,
+        scroll_artist_offset: 0,
+        scroll_album_offset: 0,
+        scroll_song_offset: 0,
+        playing_track_id: None,
+        playlists_manager: &pm,
+        is_focused: true,
+        theme: &theme,
+    };
+    let area = Rect::new(0, 0, 120, 20);
+    let mut buf = Buffer::empty(area);
+    let targets = view.render_with_targets(area, &mut buf);
+
+    let album_targets: Vec<_> = targets
+        .iter()
+        .filter(|t| t.column == ArtistColumn::Albums)
+        .collect();
+    assert_eq!(album_targets.len(), 6, "Should render 'All' + 5 albums");
+
+    let song_targets: Vec<_> = targets
+        .iter()
+        .filter(|t| t.column == ArtistColumn::Songs)
+        .collect();
+    assert_eq!(song_targets.len(), 5, "Selecting 'All' (index 0) should show all 5 artist tracks");
+
+    let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(rendered.contains(" All"), "Albums column should render 'All' at the top");
+    assert!(rendered.contains("Albums (5)"), "Albums header should display actual album count");
+    assert!(rendered.contains("Songs (5)"), "Songs header should display all 5 tracks when 'All' is selected");
 }
